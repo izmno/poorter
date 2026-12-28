@@ -66,14 +66,16 @@ jobs:
           task lint > /tmp/lint-unchecked.out 2>&1
           status=$?
           set -e
-          echo "::stop-commands::errcheckfixture"
-          cat /tmp/lint-unchecked.out
-          echo "::errcheckfixture::"
           if [ "$status" -eq 0 ]; then
+            cat /tmp/lint-unchecked.out
             echo "task lint succeeded on a discarded error"
             exit 1
           fi
-          grep -q errcheck /tmp/lint-unchecked.out
+          if ! grep -q errcheck /tmp/lint-unchecked.out; then
+            cat /tmp/lint-unchecked.out
+            echo "lint report does not name errcheck"
+            exit 1
+          fi
 
   vuln:
     runs-on: ubuntu-24.04
