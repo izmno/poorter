@@ -1,0 +1,129 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: install tools
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/golangci-lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz
+          echo "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758  /tmp/golangci-lint.tar.gz" | sha256sum -c
+          tar -xzf /tmp/golangci-lint.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/golangci-lint-2.16.0-linux-amd64/golangci-lint /usr/local/bin/golangci-lint
+          curl -fsSL -o /tmp/task.tar.gz https://github.com/go-task/task/releases/download/v3.55.0/task_linux_amd64.tar.gz
+          echo "82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03  /tmp/task.tar.gz" | sha256sum -c
+          tar -xzf /tmp/task.tar.gz -C /tmp task
+          sudo install -m 0755 /tmp/task /usr/local/bin/task
+      - name: test
+        run: |
+          set -euo pipefail
+          go test ./... -count=1 -v | tee /tmp/go-test.out
+          grep -q '^=== RUN' /tmp/go-test.out
+          if grep -q '^--- SKIP' /tmp/go-test.out; then
+            echo "a test was skipped"
+            exit 1
+          fi
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: install tools
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/golangci-lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz
+          echo "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758  /tmp/golangci-lint.tar.gz" | sha256sum -c
+          tar -xzf /tmp/golangci-lint.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/golangci-lint-2.16.0-linux-amd64/golangci-lint /usr/local/bin/golangci-lint
+          curl -fsSL -o /tmp/task.tar.gz https://github.com/go-task/task/releases/download/v3.55.0/task_linux_amd64.tar.gz
+          echo "82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03  /tmp/task.tar.gz" | sha256sum -c
+          tar -xzf /tmp/task.tar.gz -C /tmp task
+          sudo install -m 0755 /tmp/task /usr/local/bin/task
+      - name: lint
+        run: task lint
+      - name: errcheck rejects a discarded error
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'package placeholder' '' 'import "os"' '' 'func discardError() {' $'\tos.Remove("x")' '}' > internal/placeholder/unchecked.go
+          set +e
+          task lint > /tmp/lint-unchecked.out 2>&1
+          status=$?
+          set -e
+          rm -f internal/placeholder/unchecked.go
+          cat /tmp/lint-unchecked.out
+          if [ "$status" -eq 0 ]; then
+            echo "task lint succeeded on a discarded error"
+            exit 1
+          fi
+          grep -q errcheck /tmp/lint-unchecked.out
+
+  vuln:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: govulncheck
+        run: govulncheck ./...
+
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+      - name: install tools
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/golangci-lint.tar.gz https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz
+          echo "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758  /tmp/golangci-lint.tar.gz" | sha256sum -c
+          tar -xzf /tmp/golangci-lint.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/golangci-lint-2.16.0-linux-amd64/golangci-lint /usr/local/bin/golangci-lint
+          curl -fsSL -o /tmp/task.tar.gz https://github.com/go-task/task/releases/download/v3.55.0/task_linux_amd64.tar.gz
+          echo "82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03  /tmp/task.tar.gz" | sha256sum -c
+          tar -xzf /tmp/task.tar.gz -C /tmp task
+          sudo install -m 0755 /tmp/task /usr/local/bin/task
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: list tasks
+        run: |
+          set -euo pipefail
+          task --list | tee /tmp/task-list.out
+          grep -q 'test' /tmp/task-list.out
+          grep -q 'lint' /tmp/task-list.out
+          grep -q 'vuln' /tmp/task-list.out
+          grep -q 'check' /tmp/task-list.out
+      - name: task check
+        run: task check
+      - name: preserved files
+        run: |
+          set -euo pipefail
+          git diff --exit-code 291a98c -- LICENSE .gitignore README.md
+      - name: dependabot ecosystems
+        run: |
+          set -euo pipefail
+          grep -q 'package-ecosystem: gomod' .github/dependabot.yml
+          grep -q 'package-ecosystem: github-actions' .github/dependabot.yml
