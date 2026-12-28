@@ -1,3 +1,3 @@
-module github.com/izmno/poorter // pragma: allowlist secret
+module github.com/izmno/poorter
 
 go 1.26

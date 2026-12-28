@@ -5,8 +5,10 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -71,15 +73,44 @@ func GoVersion(goMod string) (string, error) {
 	return string(m[1]), nil
 }
 
-// SupportedGoVersion reports whether version is supported by the Go project
-// at the time of this change (1.26 and 1.27).
+// SupportedGoVersion reports whether the running Go toolchain can build a
+// module that declares version. It does not freeze a minor-version allowlist,
+// so a later upgrade to a newer toolchain-supported Go version still passes.
 func SupportedGoVersion(version string) bool {
-	switch version {
-	case "1.26", "1.27":
-		return true
-	default:
+	wantMajor, wantMinor, ok := parseGoMinor(version)
+	if !ok {
 		return false
 	}
+	out, err := exec.Command("go", "env", "GOVERSION").Output()
+	if err != nil {
+		return false
+	}
+	have := strings.TrimPrefix(strings.TrimSpace(string(out)), "go")
+	haveMajor, haveMinor, ok := parseGoMinor(have)
+	if !ok {
+		return false
+	}
+	if wantMajor != haveMajor {
+		return wantMajor < haveMajor
+	}
+	return wantMinor <= haveMinor
+}
+
+func parseGoMinor(version string) (int, int, bool) {
+	version = strings.TrimSpace(version)
+	parts := strings.Split(version, ".")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, false
+	}
+	minor, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	return major, minor, true
 }
 
 // TaskNames returns task keys declared under tasks: in a Taskfile.
