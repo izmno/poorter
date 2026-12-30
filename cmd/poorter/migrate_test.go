@@ -15,19 +15,19 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func TestMigrateAppliesOneMigration(t *testing.T) {
+func TestMigrateAppliesShippedMigrations(t *testing.T) {
 	for _, tc := range migrateTargets(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeMigrateConfig(t, tc.driver)
 			got := runBin(t, []string{
-				"POORTER_MASTER_KEY=master-value",
+				"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 				"POORTER_STORE_DSN=" + tc.dsn,
 			}, "migrate", "--config", cfg)
 			if got.code != 0 {
 				t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 			}
-			if strings.TrimSpace(got.stdout) != "applied 1 migration" {
-				t.Fatalf("stdout = %q, want applied 1 migration", got.stdout)
+			if strings.TrimSpace(got.stdout) != "applied 2 migrations" {
+				t.Fatalf("stdout = %q, want applied 2 migrations", got.stdout)
 			}
 		})
 	}
@@ -38,7 +38,7 @@ func TestMigrateSecondRunIsIdempotent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeMigrateConfig(t, tc.driver)
 			env := []string{
-				"POORTER_MASTER_KEY=master-value",
+				"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 				"POORTER_STORE_DSN=" + tc.dsn,
 			}
 			first := runBin(t, env, "migrate", "--config", cfg)
@@ -64,7 +64,7 @@ func TestMigrateSecondRunIsIdempotent(t *testing.T) {
 func TestMigrateUnknownDriverNamesSetting(t *testing.T) {
 	path := writeFile(t, "postgres.yaml", "issuer: https://auth.example.com\nstore:\n  driver: postgres\n  dsn_env: POORTER_STORE_DSN\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"POORTER_STORE_DSN=unused",
 	}, "migrate", "--config", path)
 	if got.code == 0 {
@@ -79,7 +79,7 @@ func TestMigrateRefusesRemoteMySQLWithoutVerifiedTLS(t *testing.T) {
 	path := writeMigrateConfig(t, "mysql")
 	dsn := "poorter:db-secret-pw@tcp(db.example.com:3306)/poorter?tls=false"
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"POORTER_STORE_DSN=" + dsn,
 	}, "migrate", "--config", path)
 	if got.code == 0 {
@@ -98,7 +98,7 @@ func TestMigrateUnreachableDatabaseOmitsPassword(t *testing.T) {
 	path := writeMigrateConfig(t, "mysql")
 	dsn := "poorter:db-secret-pw@tcp(127.0.0.1:1)/poorter"
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"POORTER_STORE_DSN=" + dsn,
 	}, "migrate", "--config", path)
 	if got.code == 0 {
@@ -121,7 +121,7 @@ func TestMigrateCreatesPrefixedTablesOnly(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := writeMigrateConfig(t, tc.driver)
 			got := runBin(t, []string{
-				"POORTER_MASTER_KEY=master-value",
+				"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 				"POORTER_STORE_DSN=" + tc.dsn,
 			}, "migrate", "--config", cfg)
 			if got.code != 0 {
@@ -160,7 +160,7 @@ func TestMigrateLeavesSharedTablesUntouched(t *testing.T) {
 
 	cfg := writeMigrateConfig(t, "mysql")
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"POORTER_STORE_DSN=" + dsn,
 	}, "migrate", "--config", cfg)
 	if got.code != 0 {
@@ -182,7 +182,7 @@ func TestMigrateConcurrentRunsApplyOnce(t *testing.T) {
 	dsn := newCLIMySQLDatabase(t)
 	cfg := writeMigrateConfig(t, "mysql")
 	env := append(os.Environ(),
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"POORTER_STORE_DSN="+dsn,
 	)
 
@@ -245,7 +245,7 @@ func TestMigrateFailureIsNotRecorded(t *testing.T) {
 
 	cfg := writeMigrateConfig(t, "sqlite")
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"POORTER_STORE_DSN=" + dsn,
 	}, "migrate", "--config", cfg)
 	if got.code == 0 {
@@ -274,7 +274,7 @@ func TestCheckConfigStillAcceptsStoreSettings(t *testing.T) {
 	got := runBin(t, []string{
 		"POORTER_TEST_SECRET=s3cr3t-value",
 		"POORTER_STORE_DSN=dsn-value",
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)

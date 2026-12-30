@@ -94,7 +94,7 @@ func TestValidConfigPasses(t *testing.T) {
 	got := runBin(t, []string{
 		"POORTER_TEST_SECRET=s3cr3t-value",
 		"POORTER_STORE_DSN=dsn-value",
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
@@ -318,7 +318,7 @@ func TestNamedPipeRefusedWithoutHanging(t *testing.T) {
 
 func TestHTTPIssuerRefused(t *testing.T) {
 	path := writeFile(t, "http-issuer.yaml", "issuer: http://auth.example.com\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -329,7 +329,7 @@ func TestHTTPIssuerRefused(t *testing.T) {
 
 func TestNonURLIssuerRefused(t *testing.T) {
 	path := writeFile(t, "bad-issuer.yaml", "issuer: not-a-url\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -349,7 +349,7 @@ func TestConnectorIssuerMustBeHTTPSURL(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeFile(t, "connector-issuer.yaml", tc.yaml)
-			got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+			got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 			if got.code == 0 {
 				t.Fatal("expected non-zero exit")
 			}
@@ -376,7 +376,7 @@ func TestIssuerRefusesUserinfoQueryAndFragment(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeFile(t, "issuer-parts.yaml", tc.yaml)
-			got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+			got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 			if got.code == 0 {
 				t.Fatal("expected non-zero exit")
 			}
@@ -456,7 +456,7 @@ func TestMissingMasterKeyEnvRefused(t *testing.T) {
 
 func TestLegacyClientFieldNamesRefused(t *testing.T) {
 	path := writeFile(t, "legacy-client.yaml", "issuer: https://auth.example.com\nclients:\n  - id: example-app\n    secret_env: POORTER_CLIENT_SECRET\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value", "POORTER_CLIENT_SECRET=client-secret"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "POORTER_CLIENT_SECRET=client-secret"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -467,11 +467,11 @@ func TestLegacyClientFieldNamesRefused(t *testing.T) {
 
 func TestErrorsNeverPrintSecret(t *testing.T) {
 	path := writeFile(t, "other-error.yaml", "issuer: https://auth.example.com\ncleints: []\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n")
-	got := runBin(t, []string{"POORTER_TEST_SECRET=s3cr3t-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_TEST_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
-	if strings.Contains(got.stdout+got.stderr, "s3cr3t-value") {
+	if strings.Contains(got.stdout+got.stderr, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") {
 		t.Fatal("combined output contained the secret")
 	}
 }
