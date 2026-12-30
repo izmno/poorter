@@ -1,0 +1,65 @@
+# Threat model
+
+Status: draft
+
+This draft is the first written threat model for Poorter. It names the assets, actors, and trust boundaries, and it lists the threats that later work must counter. Countermeasures and tests below are planned. They are not implemented in this draft.
+
+The public issuer is configuration, for example `https://auth.example.com`.
+
+## Assets
+
+Poorter protects these assets:
+
+- signing keys
+- authorization codes
+- tokens
+- sessions
+- upstream secrets
+
+Signing keys mint ID tokens and access tokens. Authorization codes, tokens, and sessions let a client or a browser act as a user. Upstream secrets let Poorter complete the upstream sign-in step.
+
+## Actors
+
+- **Browser user.** A person who opens a client, follows redirects, and approves or denies consent in the browser.
+- **Client.** An OAuth or OpenID Connect client, including an MCP client that knows only a server URL. A client may be static, registered through DCR, or identified by a CIMD URL.
+- **Upstream provider.** The identity provider that authenticates the browser user during the upstream sign-in step. Version 1 ships a generic OIDC connector.
+- **Resource server.** An API that accepts a Poorter access token, for example `https://mcp.example.com/mcp`.
+- **Operator.** The person who configures the issuer, clients, policies, and secrets.
+- **Attacker.** Anyone who can send requests, host a lookalike client, intercept a redirect, or supply a malicious metadata document or upstream claim.
+
+## Trust boundaries
+
+- The browser and Poorter. Consent pages, session cookies, and authorization redirects cross this boundary.
+- The client and Poorter. Authorization requests, token requests, DCR, and CIMD client identifiers cross this boundary.
+- Poorter and the upstream provider. The upstream redirect, callback, token exchange, and ID token cross this boundary.
+- Poorter and a CIMD host. The metadata fetch leaves Poorter and reaches a URL supplied as a client identifier.
+- Poorter and the resource server. Access tokens cross this boundary. The resource server trusts the issuer and the audience.
+- The operator configuration and the running process. Secrets come from the environment. Structure comes from the configuration file. Published URLs come from the configured issuer, never from request host headers.
+- The process and the database. Signing keys, hashed codes, hashed refresh tokens, sessions, and client records cross this boundary.
+
+## Threats
+
+Each row names one listed threat, the planned countermeasure, and the planned test that will prove that countermeasure.
+
+| Threat | Countermeasure | Test |
+| --- | --- | --- |
+| phishing through lookalike clients | Show consent for every client the operator did not pre-approve. Display the client name and the host of the client identifier, the host of the redirect URI, the resource, and the scopes, and state that the name is self-asserted. Match redirect URIs exactly, except the loopback port. Default CIMD policy is allowlist. An invalid client identifier or redirect URI shows an error page and never redirects. | An authorization request from a lookalike client shows the lookalike host on the consent page. An unknown CIMD URL or a mismatched redirect URI returns an error page and does not redirect to the client. |
+| confused deputy at the upstream | Register Poorter as its own client at the upstream provider. Bind upstream state to the browser with a `__Host-` cookie nonce. Use PKCE, `nonce`, and ID token validation on the upstream round trip. Refuse expired or mismatched state. | A callback with missing, expired, or mismatched upstream state is refused. A callback whose cookie nonce does not match the stored state is refused. |
+| code interception | Require PKCE S256 for every client and reject `plain`. Bind each authorization code to the client, the redirect URI, and the PKCE challenge. Keep codes single use and short lived. A second use revokes the tokens issued from the first use. | An authorize request without PKCE, or with `plain`, is refused. A token request with a stolen code and the wrong verifier fails. Reuse of a code revokes the tokens derived from it. |
+| token theft | Issue short-lived access tokens. Rotate refresh tokens on every use and revoke the grant when an old refresh token is replayed. Store refresh tokens and authorization codes as hashes. Keep codes, tokens, refresh tokens, secrets, cookies, and `Authorization` headers out of logs, URLs, and error messages. Send `Cache-Control: no-store` on authorize, token, register, consent, and userinfo. | Replay of a previous refresh token revokes the grant. Logs and error pages from a completed flow contain no code, token, refresh token, secret, cookie, or `Authorization` header. |
+| SSRF | Fetch CIMD documents only through the SSRF-safe fetcher. Require HTTPS. Refuse special-use addresses at dial time, after DNS. Never follow redirects. Read a bounded body with a short timeout. Fetch only the metadata document, never URLs found inside it. | CIMD fetches to loopback, link-local, private ranges, IPv4-mapped IPv6, a name that resolves to a private address, and a name whose answer changes between lookup and dial are refused. Redirects, oversized bodies, and slow bodies are refused. |
+| enumeration | Default sign-up policy is deny. A person who is not allowed gets no account and no tokens. Unknown or invalid clients and redirect URIs receive the same class of error page. Disabled users cannot obtain new tokens. Responses do not reveal whether a user record exists. | A sign-in that policy does not allow creates no account and issues no tokens. Unknown client identifiers and unknown users produce error responses that do not disclose extra account state. |
+| denial of service through DCR and CIMD fetches | Apply rate limits and body size limits on `/register`, `/authorize`, `/token`, the consent POST, and the callback. Bound CIMD response size and fetch time. Expire unused DCR registrations. Keep DCR behind a policy switch. | Requests over the rate or body limit are refused. A CIMD fetch that exceeds the size or time bound is refused. Unused DCR registrations expire. |
+| malicious upstream claims | Accept an upstream identity only after ID token validation for the configured issuer. Copy email only from validated claims. Never link two identities by email alone unless the upstream marks the email verified and the connector is configured to trust email. `sub` in Poorter tokens is the Poorter user id. | An upstream ID token with the wrong issuer, audience, nonce, or signature is refused. An unverified email does not link identities. A user blocked by sign-up policy receives no account. |
+
+## Open decisions for review
+
+These defaults come from the current plan and stay open for review:
+
+- Consent is not remembered in version 1.
+- Access token lifetime is about 10 minutes. Refresh token idle and absolute lifetimes are not fixed yet.
+- CIMD mode defaults to `allowlist`. Whether an `open` mode ships in version 1 is undecided. `allowlist` and `pattern` are the safer set.
+
+## Out of scope for this draft
+
+This draft does not implement the countermeasures. Independent review of the authorize and token paths comes later.
