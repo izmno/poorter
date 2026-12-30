@@ -33,6 +33,7 @@ type mysqlTarget struct {
 	network    string
 	host       string
 	serverName string
+	dbName     string
 	local      bool
 	tlsMode    string
 }
@@ -56,65 +57,97 @@ func prepareMySQLDSN(dsn string) (string, error) {
 	if target.local {
 		return dsn, nil
 	}
-	return appendDSNParam(dsn, mysqlVerifyTLSOption, target.serverName), nil
+	prepared := appendDSNParam(dsn, mysqlVerifyTLSOption, target.serverName)
+	parsed, err := mysqldriver.ParseDSN(prepared)
+	if err != nil || parsed.DB != target.dbName || parsed.Params.Get(mysqlVerifyTLSOption) != target.serverName {
+		return "", fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+	}
+	return prepared, nil
 }
 
+// parseMySQLTarget accepts only user[:pass]@proto(addr)/dbname[?params].
+// The address is parsed before the database name so unix(/path) is not split
+// on the slash inside the socket path. Legacy forms without proto() or
+// without /dbname are refused.
 func parseMySQLTarget(dsn string) (mysqlTarget, error) {
 	raw := strings.TrimSpace(dsn)
-	raw = strings.TrimPrefix(raw, "mysql://")
 	if raw == "" {
 		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
 	}
-
-	rest := raw
-	if at := strings.LastIndex(raw, "@"); at >= 0 {
-		rest = raw[at+1:]
+	at := strings.LastIndex(raw, "@")
+	if at <= 0 || at+1 >= len(raw) {
+		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
 	}
-	if rest == "" {
+	userinfo := raw[:at]
+	if userinfo == "" || strings.ContainsAny(userinfo, "/@") {
 		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
 	}
 
-	target := mysqlTarget{network: "tcp"}
-	addr := rest
-	if slash := strings.Index(rest, "/"); slash >= 0 {
-		addr = rest[:slash]
-		query := ""
-		if q := strings.Index(rest[slash:], "?"); q >= 0 {
-			query = rest[slash+q+1:]
-		}
-		values, err := url.ParseQuery(query)
-		if err != nil {
-			return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
-		}
-		target.tlsMode = tlsModeFromQuery(values)
-	} else if q := strings.Index(rest, "?"); q >= 0 {
-		addr = rest[:q]
-		values, err := url.ParseQuery(rest[q+1:])
-		if err != nil {
-			return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
-		}
-		target.tlsMode = tlsModeFromQuery(values)
+	rest := raw[at+1:]
+	network, addr, after, err := splitMySQLAddr(rest)
+	if err != nil {
+		return mysqlTarget{}, err
+	}
+	if !strings.HasPrefix(after, "/") {
+		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+	}
+	dbAndQuery := after[1:]
+	dbName := dbAndQuery
+	query := ""
+	if q := strings.Index(dbAndQuery, "?"); q >= 0 {
+		dbName = dbAndQuery[:q]
+		query = dbAndQuery[q+1:]
+	}
+	if dbName == "" || strings.Contains(dbName, "/") {
+		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+	}
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
 	}
 
-	switch {
-	case strings.HasPrefix(strings.ToLower(addr), "unix(") && strings.HasSuffix(addr, ")"):
-		target.network = "unix"
-		target.host = addr[len("unix(") : len(addr)-1]
-		target.local = true
-	case strings.HasPrefix(strings.ToLower(addr), "tcp(") && strings.HasSuffix(addr, ")"):
-		target.network = "tcp"
-		target.host = hostFromAddr(addr[len("tcp(") : len(addr)-1])
-	default:
-		target.host = hostFromAddr(addr)
+	target := mysqlTarget{
+		network: network,
+		dbName:  dbName,
+		tlsMode: tlsModeFromQuery(values),
 	}
-	if target.host == "" {
+	switch network {
+	case "unix":
+		if addr == "" {
+			return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+		}
+		target.host = addr
+		target.local = true
+	case "tcp":
+		target.host = hostFromAddr(addr)
+		if target.host == "" {
+			return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+		}
+		target.local = isLoopbackHost(target.host)
+	default:
 		return mysqlTarget{}, fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
 	}
 	target.serverName = target.host
-	if target.network != "unix" && isLoopbackHost(target.host) {
-		target.local = true
-	}
 	return target, nil
+}
+
+func splitMySQLAddr(rest string) (network, addr, after string, err error) {
+	lower := strings.ToLower(rest)
+	switch {
+	case strings.HasPrefix(lower, "tcp("):
+		network = "tcp"
+	case strings.HasPrefix(lower, "unix("):
+		network = "unix"
+	default:
+		return "", "", "", fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+	}
+	end := strings.Index(rest, ")")
+	if end < 0 {
+		return "", "", "", fmt.Errorf("invalid MySQL DSN for setting store.dsn_env")
+	}
+	addr = rest[len(network)+1 : end]
+	after = rest[end+1:]
+	return network, addr, after, nil
 }
 
 func tlsModeFromQuery(values url.Values) string {

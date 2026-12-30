@@ -129,8 +129,27 @@ func TestMySQLDSNRequiresVerifiedTLS(t *testing.T) {
 	if _, err := prepareMySQLDSN(local + "?tls=false"); err != nil {
 		t.Fatalf("loopback plaintext was refused: %v", err)
 	}
-	if _, err := prepareMySQLDSN("poorter:poorter@unix(/tmp/mysql.sock)/poorter"); err != nil {
+	unixDSN := "poorter:poorter@unix(/tmp/mysql.sock)/poorter"
+	got, err = prepareMySQLDSN(unixDSN)
+	if err != nil {
 		t.Fatalf("unix socket DSN was refused: %v", err)
+	}
+	if got != unixDSN {
+		t.Fatalf("unix socket DSN was rewritten")
+	}
+	target, err := parseMySQLTarget(unixDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !target.local || target.host != "/tmp/mysql.sock" || target.dbName != "poorter" {
+		t.Fatalf("unix target = %+v", target)
+	}
+
+	legacy := "poorter:db-secret-pw@tcp(db.example.com:3306)"
+	if _, err := prepareMySQLDSN(legacy); err == nil {
+		t.Fatal("legacy remote DSN without /dbname was accepted")
+	} else if strings.Contains(err.Error(), "db-secret-pw") || strings.Contains(err.Error(), legacy) {
+		t.Fatal("legacy DSN refusal contained the DSN or password")
 	}
 }
 
@@ -176,14 +195,22 @@ func TestShippedMigrationsUsePoorterPrefix(t *testing.T) {
 func TestMigrationRejectsUnprefixedTables(t *testing.T) {
 	cases := []string{
 		`CREATE TABLE orders (id INTEGER)`,
+		`CREATE TEMPORARY TABLE orders (id INTEGER)`,
 		`DROP TABLE orders`,
 		`ALTER TABLE orders ADD COLUMN sku TEXT`,
+		`ALTER TABLE poorter_ok RENAME TO orders`,
 		`INSERT INTO orders (id) VALUES (1)`,
+		`INSERT IGNORE INTO orders (id) VALUES (1)`,
+		`INSERT DELAYED INTO orders (id) VALUES (1)`,
 		`UPDATE orders SET sku = 'a'`,
+		`UPDATE poorter_ok, orders SET poorter_ok.sku = orders.sku`,
 		`DELETE FROM orders`,
 		`CREATE INDEX orders_sku ON orders (sku)`,
 		`RENAME TABLE orders TO archive`,
 		`TRUNCATE TABLE orders`,
+		"/* hide */ INSERT INTO orders (id) VALUES (1)",
+		"-- hide\nINSERT INTO orders (id) VALUES (1)",
+		`SELECT * FROM poorter_schema_migrations`,
 	}
 	for _, sql := range cases {
 		err := validateMigration(DriverSQLite, Migration{Version: "bad", SQL: sql})

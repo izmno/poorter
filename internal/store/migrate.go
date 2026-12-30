@@ -144,15 +144,18 @@ func validateMySQLMigration(migration Migration, stmts []string) error {
 }
 
 func mysqlStatementIdempotent(stmt string) bool {
-	upper := strings.ToUpper(strings.Join(strings.Fields(stmt), " "))
+	upper := strings.ToUpper(strings.Join(strings.Fields(stripSQLComments(stmt)), " "))
 	return strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS ") ||
 		strings.HasPrefix(upper, "DROP TABLE IF EXISTS ")
 }
 
 func rejectUnprefixedTable(stmt string) error {
-	names, required := tableNamesFromStatement(stmt)
-	if required && len(names) == 0 {
-		return fmt.Errorf("migration names a table without the poorter_ prefix")
+	names, err := tableNamesFromStatement(stmt)
+	if err != nil {
+		return err
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("migration statement kind cannot be classified")
 	}
 	for _, name := range names {
 		if name == "" || !strings.HasPrefix(strings.ToLower(name), "poorter_") {
@@ -162,126 +165,364 @@ func rejectUnprefixedTable(stmt string) error {
 	return nil
 }
 
-func tableNamesFromStatement(stmt string) ([]string, bool) {
-	trimmed := strings.TrimSpace(stmt)
-	upper := strings.ToUpper(strings.Join(strings.Fields(trimmed), " "))
-	switch {
-	case strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS "):
-		return []string{tableNameToken(afterKeyword(trimmed, "CREATE TABLE IF NOT EXISTS"))}, true
-	case strings.HasPrefix(upper, "CREATE TABLE "):
-		return []string{tableNameToken(afterKeyword(trimmed, "CREATE TABLE"))}, true
-	case strings.HasPrefix(upper, "DROP TABLE IF EXISTS "):
-		return tableNameList(afterKeyword(trimmed, "DROP TABLE IF EXISTS")), true
-	case strings.HasPrefix(upper, "DROP TABLE "):
-		return tableNameList(afterKeyword(trimmed, "DROP TABLE")), true
-	case strings.HasPrefix(upper, "ALTER TABLE "):
-		return []string{tableNameToken(afterKeyword(trimmed, "ALTER TABLE"))}, true
-	case strings.HasPrefix(upper, "INSERT INTO "):
-		return []string{tableNameToken(afterKeyword(trimmed, "INSERT INTO"))}, true
-	case strings.HasPrefix(upper, "REPLACE INTO "):
-		return []string{tableNameToken(afterKeyword(trimmed, "REPLACE INTO"))}, true
-	case strings.HasPrefix(upper, "UPDATE "):
-		return []string{tableNameToken(afterKeyword(trimmed, "UPDATE"))}, true
-	case strings.HasPrefix(upper, "DELETE FROM "):
-		return []string{tableNameToken(afterKeyword(trimmed, "DELETE FROM"))}, true
-	case strings.HasPrefix(upper, "TRUNCATE TABLE "):
-		return []string{tableNameToken(afterKeyword(trimmed, "TRUNCATE TABLE"))}, true
-	case strings.HasPrefix(upper, "TRUNCATE "):
-		return []string{tableNameToken(afterKeyword(trimmed, "TRUNCATE"))}, true
-	case strings.HasPrefix(upper, "RENAME TABLE "):
-		return renameTableNames(afterKeyword(trimmed, "RENAME TABLE")), true
-	case strings.Contains(upper, " INDEX ") && (strings.HasPrefix(upper, "CREATE ") || strings.HasPrefix(upper, "DROP ")):
-		return indexTableNames(trimmed), true
+func tableNamesFromStatement(stmt string) ([]string, error) {
+	tokens := sqlTokens(stripSQLComments(stmt))
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	switch tokens[0] {
+	case "CREATE":
+		return createTableNames(tokens)
+	case "DROP":
+		return dropTableNames(tokens)
+	case "ALTER":
+		return alterTableNames(tokens)
+	case "INSERT", "REPLACE":
+		return insertTableNames(tokens)
+	case "UPDATE":
+		return updateTableNames(tokens)
+	case "DELETE":
+		return deleteTableNames(tokens)
+	case "TRUNCATE":
+		return truncateTableNames(tokens)
+	case "RENAME":
+		return renameTableNames(tokens)
 	default:
-		return nil, false
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
 	}
 }
 
-func afterKeyword(stmt, keyword string) string {
-	fields := strings.Fields(stmt)
-	want := strings.Fields(keyword)
-	if len(fields) < len(want) {
-		return ""
+func createTableNames(tokens []string) ([]string, error) {
+	i := 1
+	if i < len(tokens) && (tokens[i] == "UNIQUE" || tokens[i] == "FULLTEXT" || tokens[i] == "SPATIAL") {
+		i++
 	}
-	return strings.TrimSpace(stmt[indexAfterFields(stmt, len(want)):])
+	if i < len(tokens) && tokens[i] == "INDEX" {
+		return indexOnTable(tokens)
+	}
+	if i < len(tokens) && tokens[i] == "TEMPORARY" {
+		i++
+	}
+	if i >= len(tokens) || tokens[i] != "TABLE" {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	i++
+	if i+2 < len(tokens) && tokens[i] == "IF" && tokens[i+1] == "NOT" && tokens[i+2] == "EXISTS" {
+		i += 3
+	}
+	if i >= len(tokens) || !isIdent(tokens[i]) {
+		return nil, fmt.Errorf("migration names a table without the poorter_ prefix")
+	}
+	names := []string{tokens[i]}
+	for j := i + 1; j+1 < len(tokens); j++ {
+		if tokens[j] == "LIKE" && isIdent(tokens[j+1]) {
+			names = append(names, tokens[j+1])
+		}
+	}
+	return names, nil
 }
 
-func indexAfterFields(stmt string, n int) int {
-	seen := 0
-	inField := false
-	for i, r := range stmt {
-		if r == ' ' || r == '\n' || r == '\t' {
-			if inField {
-				seen++
-				inField = false
-				if seen == n {
-					return i
-				}
+func dropTableNames(tokens []string) ([]string, error) {
+	if len(tokens) >= 2 && tokens[1] == "INDEX" {
+		return indexOnTable(tokens)
+	}
+	i := 1
+	if i < len(tokens) && tokens[i] == "TEMPORARY" {
+		i++
+	}
+	if i >= len(tokens) || tokens[i] != "TABLE" {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	i++
+	if i+1 < len(tokens) && tokens[i] == "IF" && tokens[i+1] == "EXISTS" {
+		i += 2
+	}
+	return identList(tokens[i:])
+}
+
+func alterTableNames(tokens []string) ([]string, error) {
+	if len(tokens) < 3 || tokens[1] != "TABLE" || !isIdent(tokens[2]) {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	names := []string{tokens[2]}
+	for i := 3; i+1 < len(tokens); i++ {
+		if tokens[i] == "RENAME" {
+			j := i + 1
+			if j < len(tokens) && (tokens[j] == "TO" || tokens[j] == "AS") {
+				j++
+			}
+			if j >= len(tokens) || !isIdent(tokens[j]) {
+				return nil, fmt.Errorf("migration names a table without the poorter_ prefix")
+			}
+			names = append(names, tokens[j])
+		}
+	}
+	return names, nil
+}
+
+func insertTableNames(tokens []string) ([]string, error) {
+	i := 1
+	for i < len(tokens) && (tokens[i] == "IGNORE" || tokens[i] == "DELAYED" || tokens[i] == "LOW_PRIORITY" || tokens[i] == "HIGH_PRIORITY" || tokens[i] == "OR") {
+		i++
+		if i < len(tokens) && (tokens[i] == "REPLACE" || tokens[i] == "IGNORE" || tokens[i] == "ABORT" || tokens[i] == "FAIL" || tokens[i] == "ROLLBACK") {
+			i++
+		}
+	}
+	if i < len(tokens) && tokens[i] == "INTO" {
+		i++
+	}
+	if i >= len(tokens) || !isIdent(tokens[i]) {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	return []string{tokens[i]}, nil
+}
+
+func updateTableNames(tokens []string) ([]string, error) {
+	i := 1
+	for i < len(tokens) && (tokens[i] == "LOW_PRIORITY" || tokens[i] == "IGNORE") {
+		i++
+	}
+	var names []string
+	for i < len(tokens) && tokens[i] != "SET" {
+		if tokens[i] == "," || tokens[i] == "JOIN" || tokens[i] == "INNER" || tokens[i] == "LEFT" || tokens[i] == "RIGHT" || tokens[i] == "OUTER" || tokens[i] == "CROSS" || tokens[i] == "STRAIGHT_JOIN" {
+			i++
+			continue
+		}
+		if tokens[i] == "ON" || tokens[i] == "USING" {
+			break
+		}
+		if isIdent(tokens[i]) {
+			// Skip alias after a table name: UPDATE t AS a / UPDATE t a
+			names = append(names, tokens[i])
+			i++
+			if i < len(tokens) && tokens[i] == "AS" {
+				i++
+			}
+			if i < len(tokens) && isIdent(tokens[i]) && tokens[i] != "SET" && tokens[i] != "JOIN" && tokens[i] != "INNER" && tokens[i] != "LEFT" && tokens[i] != "RIGHT" && tokens[i] != "OUTER" && tokens[i] != "CROSS" {
+				i++
 			}
 			continue
 		}
-		inField = true
+		i++
 	}
-	return len(stmt)
+	if len(names) == 0 {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	return names, nil
 }
 
-func tableNameList(rest string) []string {
+func deleteTableNames(tokens []string) ([]string, error) {
+	i := 1
+	if i < len(tokens) && tokens[i] == "FROM" {
+		i++
+	} else {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
 	var names []string
-	for _, part := range strings.Split(rest, ",") {
-		name := tableNameToken(part)
-		if name != "" {
-			names = append(names, name)
+	for i < len(tokens) && tokens[i] != "WHERE" && tokens[i] != "USING" {
+		if tokens[i] == "," {
+			i++
+			continue
+		}
+		if isIdent(tokens[i]) {
+			names = append(names, tokens[i])
+		}
+		i++
+	}
+	if i < len(tokens) && tokens[i] == "USING" {
+		more, err := identListUntil(tokens[i+1:], "WHERE")
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, more...)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	return names, nil
+}
+
+func truncateTableNames(tokens []string) ([]string, error) {
+	i := 1
+	if i < len(tokens) && tokens[i] == "TABLE" {
+		i++
+	}
+	if i >= len(tokens) || !isIdent(tokens[i]) {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	return []string{tokens[i]}, nil
+}
+
+func renameTableNames(tokens []string) ([]string, error) {
+	if len(tokens) < 5 || tokens[1] != "TABLE" {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	var names []string
+	i := 2
+	for i < len(tokens) {
+		if !isIdent(tokens[i]) {
+			return nil, fmt.Errorf("migration names a table without the poorter_ prefix")
+		}
+		names = append(names, tokens[i])
+		i++
+		if i >= len(tokens) || tokens[i] != "TO" {
+			return nil, fmt.Errorf("migration statement kind cannot be classified")
+		}
+		i++
+		if i >= len(tokens) || !isIdent(tokens[i]) {
+			return nil, fmt.Errorf("migration names a table without the poorter_ prefix")
+		}
+		names = append(names, tokens[i])
+		i++
+		if i < len(tokens) && tokens[i] == "," {
+			i++
+			continue
+		}
+		if i != len(tokens) {
+			return nil, fmt.Errorf("migration statement kind cannot be classified")
 		}
 	}
-	return names
+	return names, nil
 }
 
-func renameTableNames(rest string) []string {
+func indexOnTable(tokens []string) ([]string, error) {
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == "ON" && isIdent(tokens[i+1]) {
+			return []string{tokens[i+1]}, nil
+		}
+	}
+	return nil, fmt.Errorf("migration statement kind cannot be classified")
+}
+
+func identList(tokens []string) ([]string, error) {
+	return identListUntil(tokens, "")
+}
+
+func identListUntil(tokens []string, stop string) ([]string, error) {
 	var names []string
-	for _, part := range strings.Split(rest, ",") {
-		sides := strings.Split(part, " TO ")
-		if len(sides) != 2 {
-			sides = strings.Split(strings.ToUpper(part), " TO ")
-			if len(sides) != 2 {
-				continue
+	for _, tok := range tokens {
+		if stop != "" && tok == stop {
+			break
+		}
+		if tok == "," {
+			continue
+		}
+		if !isIdent(tok) {
+			break
+		}
+		names = append(names, tok)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("migration statement kind cannot be classified")
+	}
+	return names, nil
+}
+
+func isIdent(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	switch tok {
+	case ",", "(", ")", ".", "SET", "WHERE", "FROM", "INTO", "TABLE", "TO", "AS", "ON", "JOIN", "USING":
+		return false
+	}
+	for _, r := range tok {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func sqlTokens(stmt string) []string {
+	var tokens []string
+	var b strings.Builder
+	flush := func() {
+		if b.Len() == 0 {
+			return
+		}
+		tokens = append(tokens, strings.ToUpper(b.String()))
+		b.Reset()
+	}
+	for i := 0; i < len(stmt); i++ {
+		c := stmt[i]
+		switch c {
+		case '\'', '"', '`':
+			flush()
+			quote := c
+			i++
+			var ident strings.Builder
+			for i < len(stmt) {
+				if stmt[i] == quote {
+					if i+1 < len(stmt) && stmt[i+1] == quote {
+						ident.WriteByte(stmt[i])
+						i += 2
+						continue
+					}
+					break
+				}
+				ident.WriteByte(stmt[i])
+				i++
 			}
-			// Re-split the original part using a case-insensitive TO.
-			idx := strings.Index(strings.ToUpper(part), " TO ")
-			sides = []string{part[:idx], part[idx+4:]}
+			if quote == '`' || quote == '"' {
+				tokens = append(tokens, strings.ToUpper(ident.String()))
+			}
+		case ',', '(', ')', '.':
+			flush()
+			tokens = append(tokens, string(c))
+		case ' ', '\n', '\t', '\r':
+			flush()
+		default:
+			b.WriteByte(c)
 		}
-		names = append(names, tableNameToken(sides[0]), tableNameToken(sides[1]))
 	}
-	return names
+	flush()
+	return tokens
 }
 
-func indexTableNames(stmt string) []string {
-	upper := strings.ToUpper(stmt)
-	idx := strings.Index(upper, " ON ")
-	if idx < 0 {
-		return nil
-	}
-	return []string{tableNameToken(stmt[idx+4:])}
-}
-
-func tableNameToken(rest string) string {
-	rest = strings.TrimSpace(rest)
-	if rest == "" {
-		return ""
-	}
-	if rest[0] == '`' || rest[0] == '"' || rest[0] == '[' {
-		end := strings.IndexAny(rest[1:], "`\"]")
-		if end < 0 {
-			return ""
+func stripSQLComments(sql string) string {
+	var b strings.Builder
+	for i := 0; i < len(sql); i++ {
+		if sql[i] == '\'' || sql[i] == '"' || sql[i] == '`' {
+			quote := sql[i]
+			b.WriteByte(sql[i])
+			i++
+			for i < len(sql) {
+				b.WriteByte(sql[i])
+				if sql[i] == quote {
+					if i+1 < len(sql) && sql[i+1] == quote {
+						b.WriteByte(sql[i+1])
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
 		}
-		return rest[1 : 1+end]
+		if i+1 < len(sql) && sql[i] == '-' && sql[i+1] == '-' {
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			if i < len(sql) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*' {
+			i += 2
+			for i+1 < len(sql) && (sql[i] != '*' || sql[i+1] != '/') {
+				i++
+			}
+			i++
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(sql[i])
 	}
-	fields := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == ' ' || r == '(' || r == '\n' || r == '\t'
-	})
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.Trim(fields[0], "`\"[]")
+	return b.String()
 }
 
 func (s *SQLStore) ensureMigrationsTable(ctx context.Context, conn *sql.Conn) error {
@@ -416,17 +657,9 @@ func migrationTimestamp() string {
 }
 
 func splitSQL(script string) []string {
-	var cleaned strings.Builder
-	for _, line := range strings.Split(script, "\n") {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "--") {
-			continue
-		}
-		cleaned.WriteString(line)
-		cleaned.WriteByte('\n')
-	}
+	cleaned := stripSQLComments(script)
 	var stmts []string
-	for _, part := range strings.Split(cleaned.String(), ";") {
+	for _, part := range strings.Split(cleaned, ";") {
 		stmt := strings.TrimSpace(part)
 		if stmt != "" {
 			stmts = append(stmts, stmt)
