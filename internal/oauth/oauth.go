@@ -8,12 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"html/template"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
-	"unicode"
+	"unicode/utf8"
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/fetch"
@@ -21,9 +22,11 @@ import (
 )
 
 const (
-	authorizePath = "/authorize"
-	codeLifetime  = 60 * time.Second
-	codeBytes     = 32
+	authorizePath    = "/authorize"
+	codeLifetime     = 60 * time.Second
+	codeBytes        = 32
+	maxNonceChars    = 512
+	maxResourceBytes = 2048
 
 	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
@@ -65,27 +68,36 @@ type SignInResult struct {
 
 // SignInFunc completes the upstream sign-in step. A nil function means
 // sign-in is not available yet, and a validated request cannot complete.
+//
+// Code issuance currently has no consent gate. Do not wire this hook in
+// serve until consent lands.
 type SignInFunc func(ctx context.Context, r *http.Request) (SignInResult, error)
+
+// AllowResourceFunc reports whether a syntactically valid resource URI is
+// allowed. A nil function means syntactic checks only.
+type AllowResourceFunc func(resource string) bool
 
 // Options configures the authorization handler.
 type Options struct {
-	Issuer   string
-	Clients  ClientResolver
-	Codes    CodeStore
-	SignIn   SignInFunc
-	Now      func() time.Time
-	RandRead func([]byte) (int, error)
+	Issuer        string
+	Clients       ClientResolver
+	Codes         CodeStore
+	SignIn        SignInFunc
+	AllowResource AllowResourceFunc
+	Now           func() time.Time
+	RandRead      func([]byte) (int, error)
 }
 
 // Handler serves GET /authorize.
 type Handler struct {
-	issuer   string
-	clients  ClientResolver
-	codes    CodeStore
-	signIn   SignInFunc
-	now      func() time.Time
-	randRead func([]byte) (int, error)
-	mux      *http.ServeMux
+	issuer        string
+	clients       ClientResolver
+	codes         CodeStore
+	signIn        SignInFunc
+	allowResource AllowResourceFunc
+	now           func() time.Time
+	randRead      func([]byte) (int, error)
+	mux           *http.ServeMux
 }
 
 // New returns an authorization handler for the configured issuer.
@@ -99,13 +111,14 @@ func New(opts Options) *Handler {
 		randRead = rand.Read
 	}
 	h := &Handler{
-		issuer:   strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
-		clients:  opts.Clients,
-		codes:    opts.Codes,
-		signIn:   opts.SignIn,
-		now:      now,
-		randRead: randRead,
-		mux:      http.NewServeMux(),
+		issuer:        strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
+		clients:       opts.Clients,
+		codes:         opts.Codes,
+		signIn:        opts.SignIn,
+		allowResource: opts.AllowResource,
+		now:           now,
+		randRead:      randRead,
+		mux:           http.NewServeMux(),
 	}
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
 	if prefix := issuerPath(h.issuer); prefix != "" {
@@ -170,6 +183,10 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		h.redirectError(w, safeRedirect, "unsupported_response_type", "response_type must be code", state, hasState)
 		return
 	}
+	if mode, hasMode := queryValue(query, "response_mode"); hasMode && mode != "query" {
+		h.redirectError(w, safeRedirect, "invalid_request", "response_mode must be query", state, hasState)
+		return
+	}
 
 	challenge, hasChallenge := queryValue(query, "code_challenge")
 	method, hasMethod := queryValue(query, "code_challenge_method")
@@ -193,8 +210,16 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		h.redirectError(w, safeRedirect, "invalid_request", "nonce is required when scope includes openid", state, hasState)
 		return
 	}
+	if hasNonce && utf8.RuneCountInString(nonce) > maxNonceChars {
+		h.redirectError(w, safeRedirect, "invalid_request", "nonce is too long", state, hasState)
+		return
+	}
 
-	resource := joinResources(query["resource"])
+	resources, ok := h.normalizeResources(query["resource"])
+	if !ok {
+		h.redirectError(w, safeRedirect, "invalid_target", "resource is invalid", state, hasState)
+		return
+	}
 
 	if h.signIn == nil {
 		writeErrorPage(w)
@@ -206,7 +231,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := h.issueCode(r.Context(), resolved, challenge, resource, scope, nonce, result.Subject)
+	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject)
 	if err != nil {
 		writeErrorPage(w)
 		return
@@ -214,7 +239,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	h.redirectSuccess(w, safeRedirect, code, state, hasState)
 }
 
-func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge, resource, scope, nonce, subject string) (string, error) {
+func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string) (string, error) {
 	if h.codes == nil {
 		return "", errStoreUnavailable
 	}
@@ -229,7 +254,7 @@ func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResul
 			ClientID:      resolved.Client.ID,
 			RedirectURI:   resolved.RedirectURI,
 			CodeChallenge: challenge,
-			Resource:      resource,
+			Resource:      encodeResources(resources),
 			Scope:         scope,
 			Nonce:         nonce,
 			Subject:       subject,
@@ -446,7 +471,7 @@ func queryValue(query url.Values, key string) (string, bool) {
 func duplicatedOAuthParam(query url.Values) bool {
 	for _, key := range []string{
 		"response_type", "client_id", "redirect_uri", "scope", "state",
-		"code_challenge", "code_challenge_method", "nonce",
+		"code_challenge", "code_challenge_method", "nonce", "response_mode",
 	} {
 		if len(query[key]) > 1 {
 			return true
@@ -459,18 +484,19 @@ func validCodeChallenge(challenge string) bool {
 	if len(challenge) != 43 {
 		return false
 	}
-	for _, r := range challenge {
-		if !pkceUnreserved(r) {
+	for i := 0; i < len(challenge); i++ {
+		if !pkceBase64URL(challenge[i]) {
 			return false
 		}
 	}
 	return true
 }
 
-func pkceUnreserved(r rune) bool {
-	return unicode.IsLetter(r) && r <= unicode.MaxASCII ||
-		unicode.IsDigit(r) && r <= unicode.MaxASCII ||
-		r == '-' || r == '.' || r == '_' || r == '~'
+func pkceBase64URL(c byte) bool {
+	return c >= 'A' && c <= 'Z' ||
+		c >= 'a' && c <= 'z' ||
+		c >= '0' && c <= '9' ||
+		c == '-' || c == '_'
 }
 
 func splitScope(scope string) []string {
@@ -498,15 +524,82 @@ func containsScope(scopes []string, want string) bool {
 	return false
 }
 
-func joinResources(values []string) string {
+func (h *Handler) normalizeResources(values []string) ([]string, bool) {
+	seen := map[string]struct{}{}
 	var out []string
 	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value != "" {
-			out = append(out, value)
+		normalized, ok := normalizeResource(value)
+		if !ok {
+			return nil, false
 		}
+		if h.allowResource != nil && !h.allowResource(normalized) {
+			return nil, false
+		}
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
 	}
-	return strings.Join(out, " ")
+	return out, true
+}
+
+func normalizeResource(raw string) (string, bool) {
+	if raw == "" || len(raw) > maxResourceBytes || strings.Contains(raw, "#") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" || u.Opaque != "" {
+		return "", false
+	}
+	if u.User != nil || u.Fragment != "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if !clients.IsLoopbackHost(u.Hostname()) {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	clean := &url.URL{
+		Scheme:   scheme,
+		Host:     strings.ToLower(u.Host),
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		RawQuery: u.RawQuery,
+	}
+	normalized := clean.String()
+	if normalized == "" || len(normalized) > maxResourceBytes {
+		return "", false
+	}
+	return normalized, true
+}
+
+func encodeResources(resources []string) string {
+	if len(resources) == 0 {
+		return "[]"
+	}
+	body, err := json.Marshal(resources)
+	if err != nil {
+		return "[]"
+	}
+	return string(body)
+}
+
+// DecodeResources returns the normalised resource list stored with a code.
+func DecodeResources(stored string) []string {
+	if strings.TrimSpace(stored) == "" {
+		return nil
+	}
+	var resources []string
+	if err := json.Unmarshal([]byte(stored), &resources); err != nil {
+		return nil
+	}
+	return resources
 }
 
 func issuerPath(issuer string) string {

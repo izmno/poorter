@@ -135,8 +135,12 @@ func TestAUTH09CodeIssuedAfterSignIn(t *testing.T) {
 			if len(stored) != 1 {
 				t.Fatalf("stored = %d", len(stored))
 			}
-			if stored[0].ClientID != testClientID || stored[0].RedirectURI != testRedirect || stored[0].CodeChallenge != testChallenge || stored[0].Resource != testResource {
+			if stored[0].ClientID != testClientID || stored[0].RedirectURI != testRedirect || stored[0].CodeChallenge != testChallenge {
 				t.Fatalf("binding = %+v", stored[0])
+			}
+			gotResources := DecodeResources(stored[0].Resource)
+			if len(gotResources) != 1 || gotResources[0] != testResource {
+				t.Fatalf("stored resources = %v", gotResources)
 			}
 			if stored[0].CodeHash == code || stored[0].CodeHash != HashCode(code) {
 				t.Fatal("stored hash does not match the issued code")
@@ -547,6 +551,88 @@ func parseLocation(t *testing.T, rec *httptest.ResponseRecorder) *url.URL {
 		t.Fatal(err)
 	}
 	return u
+}
+
+func TestInvalidResourceRejected(t *testing.T) {
+	h, st := testHandler(t, store.DriverSQLite, true)
+	for _, resource := range []string{
+		"not-a-uri",
+		"javascript:alert(1)",
+		"https://mcp.example.com/mcp#frag",
+		"http://mcp.example.com/mcp",
+		"https://user:pass@mcp.example.com/mcp",
+	} {
+		rec := getAuthorize(t, h, validQuery("state=xyz", "resource="+url.QueryEscape(resource)))
+		assertRedirectError(t, rec, "invalid_target", "xyz")
+		if parseLocation(t, rec).Query().Get("code") != "" {
+			t.Fatal("invalid resource issued a code")
+		}
+	}
+	stored, err := st.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 0 {
+		t.Fatal("invalid resource stored a code")
+	}
+}
+
+func TestValidHTTPSResourceAcceptedAndStored(t *testing.T) {
+	h, st := testHandler(t, store.DriverSQLite, true)
+	rec := getAuthorize(t, h, validQuery("state=xyz", "resource="+url.QueryEscape(testResource), "resource="+url.QueryEscape(testResource)))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if parseLocation(t, rec).Query().Get("code") == "" {
+		t.Fatal("missing code")
+	}
+	stored, err := st.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 {
+		t.Fatalf("stored = %d", len(stored))
+	}
+	got := DecodeResources(stored[0].Resource)
+	if len(got) != 1 || got[0] != testResource {
+		t.Fatalf("stored resources = %v", got)
+	}
+}
+
+func TestUnsupportedResponseModeRejected(t *testing.T) {
+	h, _ := testHandler(t, store.DriverSQLite, true)
+	for _, mode := range []string{"fragment", "form_post", "bogus"} {
+		rec := getAuthorize(t, h, validQuery("state=xyz", "response_mode="+mode))
+		assertRedirectError(t, rec, "invalid_request", "xyz")
+	}
+	ok := getAuthorize(t, h, validQuery("state=xyz", "response_mode=query"))
+	if ok.Code != http.StatusFound || parseLocation(t, ok).Query().Get("code") == "" {
+		t.Fatalf("query response_mode status = %d", ok.Code)
+	}
+}
+
+func TestCodeChallengeRejectsNonBase64URL(t *testing.T) {
+	h, _ := testHandler(t, store.DriverSQLite, true)
+	dot := strings.Repeat("A", 42) + "."
+	tilde := strings.Repeat("A", 42) + "~"
+	for _, challenge := range []string{dot, tilde} {
+		rec := getAuthorize(t, h, validQuery("state=xyz", "code_challenge="+challenge))
+		assertRedirectError(t, rec, "invalid_request", "xyz")
+	}
+}
+
+func TestNonceLengthCapped(t *testing.T) {
+	h, st := testHandler(t, store.DriverSQLite, true)
+	nonce := strings.Repeat("n", 513)
+	rec := getAuthorize(t, h, validQuery("state=xyz", "scope=openid", "nonce="+nonce))
+	assertRedirectError(t, rec, "invalid_request", "xyz")
+	stored, err := st.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 0 {
+		t.Fatal("overlong nonce stored a code")
+	}
 }
 
 func assertErrorPage(t *testing.T, rec *httptest.ResponseRecorder) {
