@@ -143,6 +143,10 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 			writeErrorPage(w)
 			return
 		}
+		if !isValidRedirectURI(redirectURI) && redirectURI != "" {
+			writeErrorPage(w)
+			return
+		}
 	}
 
 	resolved := clients.AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
@@ -150,7 +154,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		resolved = h.clients.Authorize(r.Context(), clientID, redirectURI)
 	}
 	safeRedirect, ok := registeredRedirectTarget(resolved.Client, resolved.RedirectURI)
-	if resolved.ErrorPage || resolved.RedirectURI == "" || !ok {
+	if resolved.ErrorPage || resolved.RedirectURI == "" || !ok || !isValidRedirectURI(safeRedirect) {
 		writeErrorPage(w)
 		return
 	}
@@ -273,13 +277,21 @@ func (h *Handler) redirectSuccess(w http.ResponseWriter, redirectURI, code, stat
 }
 
 func writeSafeRedirect(w http.ResponseWriter, redirectURI string, params url.Values) {
+	if !isValidRedirectURI(redirectURI) {
+		writeErrorPage(w)
+		return
+	}
 	target, ok := rebuiltRedirect(redirectURI, params)
-	if !ok {
+	if !ok || !isValidRedirectURI(target) {
 		writeErrorPage(w)
 		return
 	}
 	w.Header().Set("Location", target)
 	w.WriteHeader(http.StatusFound)
+}
+
+func isValidRedirectURI(redirectURI string) bool {
+	return clients.ValidateRedirectURI(redirectURI) == nil
 }
 
 func rebuiltRedirect(redirectURI string, params url.Values) (string, bool) {

@@ -147,6 +147,9 @@ func CheckURL(rawURL string) error {
 // Fetch retrieves rawURL. It returns the body and headers only for a
 // 200 response that arrives within the size and time limits.
 func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
+	if !isLocalUrl(rawURL) {
+		return Result{}, fmt.Errorf("%w: invalid", ErrInvalidURL)
+	}
 	u, err := parseMetadataURL(rawURL)
 	if err != nil {
 		return Result{}, err
@@ -356,6 +359,11 @@ func (c *Client) resolveChecked(ctx context.Context, host string) ([]net.IP, err
 		}
 	}
 	return ips, nil
+}
+
+func isLocalUrl(rawURL string) bool {
+	_, err := parseMetadataURL(rawURL)
+	return err == nil
 }
 
 func parseMetadataURL(rawURL string) (*url.URL, error) {
