@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"html/template"
@@ -63,10 +65,23 @@ type Connector interface {
 }
 
 // BoundSubject returns the authorization-code subject for an upstream
-// identity. The value binds the connector, issuer, and upstream subject so
-// the same claim from two providers cannot collide.
+// identity. The value is a fixed-length opaque hash of the connector,
+// issuer, and upstream subject so the same claim from two providers
+// cannot collide and the stored subject stays within the column limit.
 func BoundSubject(connector, issuer, subject string) string {
-	return connector + "\n" + issuer + "\n" + subject
+	sum := sha256.Sum256(lengthPrefixed(connector, issuer, subject))
+	return "u1." + base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func lengthPrefixed(parts ...string) []byte {
+	var buf []byte
+	for _, part := range parts {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(part)))
+		buf = append(buf, n[:]...)
+		buf = append(buf, part...)
+	}
+	return buf
 }
 
 // StartResult is the upstream redirect produced when sign-in starts.

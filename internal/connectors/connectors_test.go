@@ -242,6 +242,29 @@ func TestCONN04FinishReturnsVerifiedIdentity(t *testing.T) {
 	_ = cookie
 }
 
+func TestBoundSubjectStableAndDistinct(t *testing.T) {
+	first := BoundSubject("corp", "https://idp.example.com", "u-123")
+	again := BoundSubject("corp", "https://idp.example.com", "u-123")
+	if first != again {
+		t.Fatal("the same upstream identity produced different stored subjects")
+	}
+	if strings.Contains(first, "\n") {
+		t.Fatal("stored subject contained a newline")
+	}
+	if len(first) > 255 {
+		t.Fatalf("stored subject length = %d, want at most 255", len(first))
+	}
+	if BoundSubject("other", "https://idp.example.com", "u-123") == first {
+		t.Fatal("different connectors produced the same stored subject")
+	}
+	if BoundSubject("corp", "https://other.example.com", "u-123") == first {
+		t.Fatal("different issuers produced the same stored subject")
+	}
+	if BoundSubject("corp", "https://idp.example.com", "u-999") == first {
+		t.Fatal("different upstream subjects produced the same stored subject")
+	}
+}
+
 func TestCONN06WrongNonceRefused(t *testing.T) {
 	env := startEnv(t, store.DriverSQLite)
 	env.up.mu.Lock()

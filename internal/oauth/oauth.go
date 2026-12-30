@@ -93,9 +93,9 @@ type PendingAuthorization struct {
 type BeginSignInFunc func(w http.ResponseWriter, r *http.Request, pending PendingAuthorization)
 
 // ConsentAllows reports whether a validated authorization may continue
-// without an interactive consent step. Until CP-020 lands, only an
-// operator-listed static client (PreApproved) is allowed. CP-020 replaces
-// this function with a real consent decision.
+// without an interactive consent step. Until a consent screen is
+// implemented, only an operator-listed static client (PreApproved) is
+// allowed. A later consent screen replaces this function.
 func ConsentAllows(client clients.Client) bool {
 	return client.PreApproved
 }
@@ -284,8 +284,9 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 // CompleteAuthorization issues a Poorter authorization code for a pending
-// request and redirects to the client. Until CP-020 lands, ConsentAllows
-// is the fail-closed gate: only a pre-approved client receives a code.
+// request and redirects to the client. Until a consent screen is
+// implemented, ConsentAllows is the fail-closed gate: only a pre-approved
+// client receives a code.
 func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string) {
 	setAuthorizeHeaders(w)
 	if strings.TrimSpace(subject) == "" {
