@@ -20,10 +20,11 @@ import (
 
 func TestServeInvalidConfigDoesNotListen(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte("cleints: []\nissuer: https://auth.example.com\n"), 0o644); err != nil {
+	addr := freeListenAddr(t)
+	body := "cleints: []\nissuer: https://auth.example.com\nlisten: " + addr + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "bad.yaml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	addr := freeListenAddr(t)
 	cmd := exec.Command(poorterBin, "serve", "--config", "bad.yaml")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "POORTER_MASTER_KEY="+testMasterKeyHex)

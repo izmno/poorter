@@ -82,6 +82,9 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	})
 	server := newHTTPServer(addr, handler)
 
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "serve: cannot listen")
@@ -93,9 +96,6 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	go func() {
 		errCh <- server.Serve(ln)
 	}()
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
 
 	select {
 	case err := <-errCh:

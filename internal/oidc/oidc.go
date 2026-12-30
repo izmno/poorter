@@ -69,18 +69,31 @@ func New(opts Options) *Handler {
 		now:     now,
 		mux:     http.NewServeMux(),
 	}
-	h.mux.HandleFunc("GET "+discoveryPath, h.serveDiscovery)
-	h.mux.HandleFunc("GET "+jwksPath, h.serveJWKS)
+	h.mux.HandleFunc(discoveryPath, h.serveDiscovery)
+	h.mux.HandleFunc(jwksPath, h.serveJWKS)
 	if prefix := issuerPath(issuer); prefix != "" {
-		h.mux.HandleFunc("GET "+prefix+discoveryPath, h.serveDiscovery)
-		h.mux.HandleFunc("GET "+prefix+jwksPath, h.serveJWKS)
+		h.mux.HandleFunc(prefix+discoveryPath, h.serveDiscovery)
+		h.mux.HandleFunc(prefix+jwksPath, h.serveJWKS)
 	}
 	return h
 }
 
 // ServeHTTP writes discovery, JWKS, or an error status.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.isDocumentPath(r.URL.Path) && r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	h.mux.ServeHTTP(w, r)
+}
+
+func (h *Handler) isDocumentPath(path string) bool {
+	if path == discoveryPath || path == jwksPath {
+		return true
+	}
+	prefix := issuerPath(h.issuer)
+	return prefix != "" && (path == prefix+discoveryPath || path == prefix+jwksPath)
 }
 
 func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) {

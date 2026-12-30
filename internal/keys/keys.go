@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/izmno/poorter/internal/store"
 )
@@ -27,6 +28,7 @@ type Backend interface {
 	CountSigningKeys(ctx context.Context) (int, error)
 	InsertFirstSigningKey(ctx context.Context, key store.SigningKey) error
 	InsertNextSigningKey(ctx context.Context, key store.SigningKey) error
+	ApplyKeyRotation(ctx context.Context, retiredAt time.Time, createNext func() (store.SigningKey, error)) (kid, alg string, promoted bool, err error)
 }
 
 // Generate creates the first signing key, stores it encrypted, and returns
@@ -56,22 +58,24 @@ func Generate(ctx context.Context, db Backend, masterKey []byte, algorithm strin
 	return record.Kid, record.Alg, nil
 }
 
-// Rotate creates a next signing key that is stored but not used for signing.
-// Existing keys must decrypt with masterKey. The active key is left unchanged.
-func Rotate(ctx context.Context, db Backend, masterKey []byte, algorithm string) (kid, alg string, err error) {
+// Rotate advances signing-key rotation by one step. When no next key exists
+// it creates one that is published and not used for signing. When a next key
+// already exists it promotes that key and retires the previous signing key.
+// Existing keys must decrypt with masterKey.
+func Rotate(ctx context.Context, db Backend, masterKey []byte, algorithm string) (kid, alg string, promoted bool, err error) {
 	alg, err = NormalizeAlgorithm(algorithm)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	stored, err := db.ListSigningKeys(ctx)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	active := false
 	for _, key := range stored {
 		plain, err := decryptPrivateKey(masterKey, key.Kid, key.PrivateKey)
 		if err != nil {
-			return "", "", ErrDecrypt
+			return "", "", false, ErrDecrypt
 		}
 		Zero(plain)
 		if key.Signing {
@@ -79,16 +83,11 @@ func Rotate(ctx context.Context, db Backend, masterKey []byte, algorithm string)
 		}
 	}
 	if !active {
-		return "", "", ErrNoActiveKey
+		return "", "", false, ErrNoActiveKey
 	}
-	record, err := encryptedRecord(masterKey, alg, false)
-	if err != nil {
-		return "", "", err
-	}
-	if err := db.InsertNextSigningKey(ctx, record); err != nil {
-		return "", "", err
-	}
-	return record.Kid, record.Alg, nil
+	return db.ApplyKeyRotation(ctx, time.Now().UTC(), func() (store.SigningKey, error) {
+		return encryptedRecord(masterKey, alg, false)
+	})
 }
 
 func encryptedRecord(masterKey []byte, alg string, signing bool) (store.SigningKey, error) {
@@ -122,5 +121,6 @@ func InspectPrivateKey(masterKey []byte, kid, stored, alg string) error {
 	if err != nil {
 		return fmt.Errorf("stored signing key is not a private key")
 	}
+	defer clearParsedPrivateKey(parsed)
 	return checkKeyParameters(parsed, alg)
 }

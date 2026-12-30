@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/izmno/poorter/internal/store"
+
 	_ "github.com/go-mysql-org/go-mysql/driver"
 	_ "modernc.org/sqlite"
 )
@@ -26,8 +28,12 @@ func TestMigrateAppliesShippedMigrations(t *testing.T) {
 			if got.code != 0 {
 				t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 			}
-			if strings.TrimSpace(got.stdout) != "applied 3 migrations" {
-				t.Fatalf("stdout = %q, want applied 3 migrations", got.stdout)
+			want, err := store.ShippedMigrations(tc.driver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(got.stdout) != formatApplied(len(want)) {
+				t.Fatalf("stdout = %q, want %s", got.stdout, formatApplied(len(want)))
 			}
 		})
 	}

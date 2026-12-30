@@ -18,9 +18,10 @@ const (
 	DriverMySQL  = "mysql"
 	DriverSQLite = "sqlite"
 
-	migrationsTable = "poorter_schema_migrations"
-	migrateLockName = "poorter_schema_migrate"
-	openTimeout     = 5 * time.Second
+	migrationsTable    = "poorter_schema_migrations"
+	migrateLockName    = "poorter_schema_migrate"
+	signingKeyLockName = "poorter_signing_keys"
+	openTimeout        = 5 * time.Second
 )
 
 // Store is the database handle used by Poorter. Callers do not depend on

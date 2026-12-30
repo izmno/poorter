@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"fmt"
+	"math/big"
 )
 
 func checkKeyParameters(parsed any, alg string) error {
@@ -35,5 +36,28 @@ func checkKeyParameters(parsed any, alg string) error {
 		return nil
 	default:
 		return fmt.Errorf("unknown signing algorithm")
+	}
+}
+
+func clearParsedPrivateKey(parsed any) {
+	switch key := parsed.(type) {
+	case *rsa.PrivateKey:
+		clearBigInt(key.D)
+		for _, prime := range key.Primes {
+			clearBigInt(prime)
+		}
+		clearBigInt(key.Precomputed.Dp)
+		clearBigInt(key.Precomputed.Dq)
+		clearBigInt(key.Precomputed.Qinv)
+	case ed25519.PrivateKey:
+		for i := range key {
+			key[i] = 0
+		}
+	}
+}
+
+func clearBigInt(n *big.Int) {
+	if n != nil {
+		n.SetInt64(0)
 	}
 }

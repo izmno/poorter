@@ -27,18 +27,19 @@ func runKeys(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 }
 
 func runKeysGenerate(args []string, stdout, stderr io.Writer, lookup envLookup) int {
-	return runKeysCommand("generate", args, stdout, stderr, lookup, func(ctx context.Context, db *store.SQLStore, masterKey []byte, algorithm string) (string, string, error) {
-		return keys.Generate(ctx, db, masterKey, algorithm)
+	return runKeysCommand("generate", args, stdout, stderr, lookup, func(ctx context.Context, db *store.SQLStore, masterKey []byte, algorithm string) (string, string, bool, error) {
+		kid, alg, err := keys.Generate(ctx, db, masterKey, algorithm)
+		return kid, alg, false, err
 	}, "created signing key %s (%s)")
 }
 
 func runKeysRotate(args []string, stdout, stderr io.Writer, lookup envLookup) int {
-	return runKeysCommand("rotate", args, stdout, stderr, lookup, func(ctx context.Context, db *store.SQLStore, masterKey []byte, algorithm string) (string, string, error) {
+	return runKeysCommand("rotate", args, stdout, stderr, lookup, func(ctx context.Context, db *store.SQLStore, masterKey []byte, algorithm string) (string, string, bool, error) {
 		return keys.Rotate(ctx, db, masterKey, algorithm)
-	}, "created next signing key %s (%s)")
+	}, "")
 }
 
-func runKeysCommand(name string, args []string, stdout, stderr io.Writer, lookup envLookup, op func(context.Context, *store.SQLStore, []byte, string) (string, string, error), success string) int {
+func runKeysCommand(name string, args []string, stdout, stderr io.Writer, lookup envLookup, op func(context.Context, *store.SQLStore, []byte, string) (string, string, bool, error), success string) int {
 	fs := flag.NewFlagSet("keys "+name, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to the YAML config file")
@@ -82,10 +83,18 @@ func runKeysCommand(name string, args []string, stdout, stderr io.Writer, lookup
 	}
 	defer func() { _ = db.Close() }()
 
-	kid, alg, err := op(ctx, db, masterKey, cfg.Keys.Algorithm)
+	kid, alg, promoted, err := op(ctx, db, masterKey, cfg.Keys.Algorithm)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "keys %s: %s\n", name, err.Error())
 		return 1
+	}
+	if name == "rotate" {
+		if promoted {
+			_, _ = fmt.Fprintf(stdout, "activated signing key %s (%s)\n", kid, alg)
+			return 0
+		}
+		_, _ = fmt.Fprintf(stdout, "created next signing key %s (%s)\n", kid, alg)
+		return 0
 	}
 	_, _ = fmt.Fprintf(stdout, success+"\n", kid, alg)
 	return 0

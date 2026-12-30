@@ -58,21 +58,26 @@ func TestDiscoveryDocument(t *testing.T) {
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
 	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
 	assertContainsAll(t, body["scopes_supported"], []string{"openid", "profile", "email", "offline_access"})
-	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "client_id_metadata_document_supported"} {
+	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint"} {
 		if _, ok := body[missing]; ok {
 			t.Fatalf("discovery listed %s", missing)
 		}
+	}
+	if body["client_id_metadata_document_supported"] != true {
+		t.Fatalf("client_id_metadata_document_supported = %v", body["client_id_metadata_document_supported"])
 	}
 }
 
 func TestUnsupportedMethods(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
 	for _, path := range []string{discoveryPath, jwksPath} {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, path, nil)
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("POST %s status = %d, want 405", path, rec.Code)
+		for _, method := range []string{http.MethodPost, http.MethodHead, http.MethodPut} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(method, path, nil)
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s status = %d, want 405", method, path, rec.Code)
+			}
 		}
 	}
 }
@@ -118,9 +123,12 @@ func TestJWKSPublishesNextKeyAfterRotate(t *testing.T) {
 			if len(before) != 1 {
 				t.Fatalf("before rotate keys = %d", len(before))
 			}
-			nextKID, _, err := keys.Rotate(context.Background(), st, master, "rs256")
+			nextKID, _, promoted, err := keys.Rotate(context.Background(), st, master, "rs256")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if promoted {
+				t.Fatal("first rotate promoted a key")
 			}
 			after := fetchJWKS(t, h)
 			if len(after) != 2 {
@@ -154,16 +162,35 @@ func TestRetiredKeyStaysPublishedDuringOverlap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			nextKID, _, err := keys.Rotate(context.Background(), st, master, "rs256")
+			nextKID, _, promoted, err := keys.Rotate(context.Background(), st, master, "rs256")
 			if err != nil {
 				t.Fatal(err)
 			}
-			retiredAt := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-			if err := st.RetireSigningKey(context.Background(), oldKID, retiredAt); err != nil {
+			if promoted {
+				t.Fatal("first rotate promoted a key")
+			}
+			activated, _, promoted, err := keys.Rotate(context.Background(), st, master, "rs256")
+			if err != nil {
 				t.Fatal(err)
 			}
-			if err := st.ActivateSigningKey(context.Background(), nextKID); err != nil {
+			if !promoted || activated != nextKID {
+				t.Fatalf("second rotate promoted=%v kid=%s, want %s", promoted, activated, nextKID)
+			}
+			records, err := st.ListPublishedKeyRecords(context.Background())
+			if err != nil {
 				t.Fatal(err)
+			}
+			var retiredAt time.Time
+			for _, record := range records {
+				if record.Kid == oldKID {
+					retiredAt = record.RetiredAt
+				}
+				if record.Kid == nextKID && !record.Signing {
+					t.Fatal("promoted key is not signing")
+				}
+			}
+			if retiredAt.IsZero() {
+				t.Fatal("second rotate did not record a retirement time")
 			}
 
 			during := retiredAt.Add(5 * time.Minute)
@@ -224,7 +251,7 @@ func TestConcurrentJWKSReadsStayComplete(t *testing.T) {
 			}
 		}()
 	}
-	if _, _, err := keys.Rotate(context.Background(), st, master, "rs256"); err != nil {
+	if _, _, _, err := keys.Rotate(context.Background(), st, master, "rs256"); err != nil {
 		t.Fatal(err)
 	}
 	wg.Wait()
