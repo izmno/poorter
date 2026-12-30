@@ -26,6 +26,16 @@ cimd:
     - "*.example.com"
 ```
 
+## CORS
+
+```yaml
+cors:
+  allowed_origins:
+    - https://app.example.com
+```
+
+`cors.allowed_origins` lists browser origins that may read OAuth authorization server metadata and `/jwks`. When the list is omitted or empty, those responses send no `Access-Control-Allow-Origin` header. Other endpoints never send CORS headers. Each origin is `https`, or `http` on loopback, with no path, query, fragment, or userinfo.
+
 ## Signing keys
 
 `poorter keys generate` creates the first signing key. `poorter keys rotate` is a two-step command:
