@@ -26,8 +26,8 @@ func TestMigrateAppliesShippedMigrations(t *testing.T) {
 			if got.code != 0 {
 				t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 			}
-			if strings.TrimSpace(got.stdout) != "applied 2 migrations" {
-				t.Fatalf("stdout = %q, want applied 2 migrations", got.stdout)
+			if strings.TrimSpace(got.stdout) != "applied 3 migrations" {
+				t.Fatalf("stdout = %q, want applied 3 migrations", got.stdout)
 			}
 		})
 	}
