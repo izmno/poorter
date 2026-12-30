@@ -44,7 +44,7 @@ func TestDiscoveryDocument(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"issuer", "jwks_uri", "response_types_supported", "subject_types_supported", "id_token_signing_alg_values_supported"} {
+	for _, key := range []string{"issuer", "jwks_uri", "subject_types_supported", "id_token_signing_alg_values_supported"} {
 		if _, ok := body[key]; !ok {
 			t.Fatalf("missing %s", key)
 		}
@@ -56,12 +56,11 @@ func TestDiscoveryDocument(t *testing.T) {
 		t.Fatalf("jwks_uri = %v", body["jwks_uri"])
 	}
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
-	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
 	assertContainsAll(t, body["scopes_supported"], []string{"openid", "profile", "email", "offline_access"})
-	if body["authorization_endpoint"] != testIssuer+"/authorize" {
-		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
-	}
-	for _, missing := range []string{"token_endpoint", "userinfo_endpoint", "revocation_endpoint"} {
+	for _, missing := range []string{
+		"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint",
+		"response_types_supported", "grant_types_supported", "token_endpoint_auth_methods_supported",
+	} {
 		if _, ok := body[missing]; ok {
 			t.Fatalf("discovery listed %s", missing)
 		}
@@ -73,7 +72,7 @@ func TestDiscoveryDocument(t *testing.T) {
 
 func TestUnsupportedMethods(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
-	for _, path := range []string{discoveryPath, jwksPath} {
+	for _, path := range []string{discoveryPath, metadataPath, jwksPath} {
 		for _, method := range []string{http.MethodPost, http.MethodHead, http.MethodPut} {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(method, path, nil)
@@ -488,16 +487,28 @@ func newOIDCMySQLDatabase(t *testing.T) string {
 
 func TestDiscoveryAuthorizationEndpoint(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, discoveryPath, nil)
-	req.Host = "evil.example.com"
-	h.ServeHTTP(rec, req)
-	var body map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := h.Register(Endpoint{
+		Kind:          Authorization,
+		Path:          "/authorize",
+		Handler:       http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		ResponseTypes: []string{"code"},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if body["authorization_endpoint"] != testIssuer+"/authorize" {
-		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
+	for _, path := range []string{discoveryPath, metadataPath} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "evil.example.com"
+		h.ServeHTTP(rec, req)
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["authorization_endpoint"] != testIssuer+"/authorize" {
+			t.Fatalf("%s authorization_endpoint = %v", path, body["authorization_endpoint"])
+		}
+		assertStringList(t, body["response_types_supported"], []string{"code"})
+		assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
 	}
 }
 

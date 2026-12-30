@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -122,6 +123,9 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	if body["authorization_endpoint"] != "https://auth.example.com/authorize" {
 		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
 	}
+	if got, _ := body["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
+		t.Fatalf("response_types_supported = %v", body["response_types_supported"])
+	}
 
 	unknown := getURL(t, "http://"+listen+"/authorize?response_type=code&client_id=ghost&redirect_uri=https://app.example.com/callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
 	if unknown.status != http.StatusBadRequest {
@@ -129,6 +133,24 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	}
 	if unknown.header.Get("Location") != "" {
 		t.Fatalf("unknown client redirected to %q", unknown.header.Get("Location"))
+	}
+
+	meta := getURL(t, "http://"+listen+"/.well-known/oauth-authorization-server")
+	if meta.status != http.StatusOK {
+		t.Fatalf("metadata status = %d", meta.status)
+	}
+	var metaBody map[string]any
+	if err := json.Unmarshal([]byte(meta.body), &metaBody); err != nil {
+		t.Fatal(err)
+	}
+	if metaBody["issuer"] != "https://auth.example.com" {
+		t.Fatalf("metadata issuer = %v", metaBody["issuer"])
+	}
+	if metaBody["authorization_endpoint"] != "https://auth.example.com/authorize" {
+		t.Fatalf("metadata authorization_endpoint = %v", metaBody["authorization_endpoint"])
+	}
+	if got, _ := metaBody["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
+		t.Fatalf("metadata response_types_supported = %v", metaBody["response_types_supported"])
 	}
 
 	jwks := getURL(t, "http://"+listen+"/jwks")
@@ -318,23 +340,41 @@ func portOpen(addr string) bool {
 	return true
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type serveProc struct {
 	cmd    *exec.Cmd
-	stdout *strings.Builder
-	stderr *strings.Builder
+	stdout *lockedBuffer
+	stderr *lockedBuffer
 }
 
 func startServe(t *testing.T, cfg, dsn, master string) *serveProc {
 	t.Helper()
 	cmd := exec.Command(poorterBin, "serve", "--config", cfg)
 	cmd.Env = append(os.Environ(), keysEnv(dsn, master)...)
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &lockedBuffer{}
+	stderr := &lockedBuffer{}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	proc := &serveProc{cmd: cmd, stdout: &stdout, stderr: &stderr}
+	proc := &serveProc{cmd: cmd, stdout: stdout, stderr: stderr}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if strings.Contains(stdout.String(), "listening on ") {

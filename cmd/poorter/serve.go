@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -78,7 +77,12 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	if addr == "" {
 		addr = defaultListen
 	}
-	handler := newServeHandler(protocolHandler(cfg, db), db, cfg.Keys.MasterKey, newMetrics())
+	protocol, err := protocolHandler(cfg, db)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "serve: cannot register authorization endpoint")
+		return 1
+	}
+	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, newMetrics())
 	server := newHTTPServer(addr, handler)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -119,45 +123,26 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	}
 }
 
-func protocolHandler(cfg *Config, db *store.SQLStore) http.Handler {
+func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 	oidcHandler := oidc.New(oidc.Options{
-		Issuer: cfg.Issuer,
-		Keys:   db,
+		Issuer:      cfg.Issuer,
+		Keys:        db,
+		CORSOrigins: cfg.CORS.AllowedOrigins,
 	})
 	oauthHandler := oauth.New(oauth.Options{
 		Issuer:  cfg.Issuer,
 		Clients: cfg.Resolver,
 		Codes:   db,
 	})
-	mux := http.NewServeMux()
-	mux.Handle("/authorize", oauthHandler)
-	mux.Handle("/", oidcHandler)
-	if prefix := issuerMountPath(cfg.Issuer); prefix != "" {
-		mux.Handle(prefix+"/authorize", oauthHandler)
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:          oidc.Authorization,
+		Path:          "/authorize",
+		Handler:       oauthHandler,
+		ResponseTypes: []string{"code"},
+	}); err != nil {
+		return nil, err
 	}
-	return mux
-}
-
-func issuerMountPath(issuer string) string {
-	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
-	if issuer == "" {
-		return ""
-	}
-	const marker = "://"
-	i := strings.Index(issuer, marker)
-	if i < 0 {
-		return ""
-	}
-	rest := issuer[i+len(marker):]
-	slash := strings.Index(rest, "/")
-	if slash < 0 {
-		return ""
-	}
-	path := strings.TrimSuffix(rest[slash:], "/")
-	if path == "" || path == "/" {
-		return ""
-	}
-	return path
+	return oidcHandler, nil
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
