@@ -1,0 +1,523 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const maxConfigBytes = 1 << 20 // 1 MiB
+
+const maxEnvNameBytes = 64
+
+var envNamePattern = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$`)
+
+type fieldKind int
+
+const (
+	kindString fieldKind = iota
+	kindStringList
+	kindMap
+	kindMapList
+	kindSecret
+	kindEnum
+	kindHTTPSURL
+)
+
+type fieldSpec struct {
+	kind     fieldKind
+	required bool
+	enum     []string
+	fields   map[string]fieldSpec
+}
+
+type Client struct {
+	ID           string
+	RedirectURIs []string
+	SecretEnv    string
+	Secret       string
+}
+
+type Connector struct {
+	Name            string
+	Issuer          string
+	ClientID        string
+	ClientSecretEnv string
+	ClientSecret    string
+	Scopes          []string
+}
+
+type Store struct {
+	Driver string
+	DSNEnv string
+	DSN    string
+}
+
+type Keys struct {
+	MasterKeyEnv string
+	MasterKey    string
+}
+
+// Config is the loaded and validated configuration. Secret values are held
+// only in memory and must never be written to logs or error messages.
+type Config struct {
+	Issuer     string
+	Listen     string
+	Clients    []Client
+	Connectors []Connector
+	Store      Store
+	Keys       Keys
+}
+
+type configError struct {
+	file string
+	msg  string
+}
+
+func (e *configError) Error() string {
+	if e.file == "" {
+		return e.msg
+	}
+	return e.file + ": " + e.msg
+}
+
+func configErrorf(file, format string, args ...any) *configError {
+	return &configError{file: file, msg: fmt.Sprintf(format, args...)}
+}
+
+var clientFields = map[string]fieldSpec{
+	"client_id":         {kind: kindString},
+	"redirect_uris":     {kind: kindStringList},
+	"client_secret_env": {kind: kindSecret},
+}
+
+var connectorFields = map[string]fieldSpec{
+	"name":              {kind: kindString},
+	"issuer":            {kind: kindHTTPSURL},
+	"client_id":         {kind: kindString},
+	"client_secret_env": {kind: kindSecret},
+	"scopes":            {kind: kindStringList},
+}
+
+var storeFields = map[string]fieldSpec{
+	"driver":  {kind: kindEnum, enum: []string{"sqlite", "mysql"}},
+	"dsn_env": {kind: kindSecret},
+}
+
+var keysFields = map[string]fieldSpec{
+	"master_key_env": {kind: kindSecret, required: true},
+}
+
+var rootFields = map[string]fieldSpec{
+	"issuer":     {kind: kindHTTPSURL, required: true},
+	"listen":     {kind: kindString},
+	"clients":    {kind: kindMapList, fields: clientFields},
+	"connectors": {kind: kindMapList, fields: connectorFields},
+	"store":      {kind: kindMap, fields: storeFields},
+	"keys":       {kind: kindMap, required: true, fields: keysFields},
+}
+
+type envLookup func(string) (string, bool)
+
+// LoadConfig reads path, validates it against the config schema, and resolves
+// every secret reference from the environment.
+func LoadConfig(path string, lookup envLookup) (*Config, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	data, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseConfig(path, data, lookup)
+}
+
+func readConfigFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, configErrorf(path, "no such file")
+		}
+		return nil, configErrorf(path, "cannot read file")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, configErrorf(path, "not a regular file")
+	}
+	if info.Size() > maxConfigBytes {
+		return nil, configErrorf(path, "file exceeds size limit")
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, configErrorf(path, "no such file")
+		}
+		return nil, configErrorf(path, "cannot read file")
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, configErrorf(path, "cannot read file")
+	}
+	if len(data) > maxConfigBytes {
+		return nil, configErrorf(path, "file exceeds size limit")
+	}
+	return data, nil
+}
+
+func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
+	root, err := decodeRoot(path, data)
+	if err != nil {
+		return nil, err
+	}
+	values := map[string]any{}
+	if err := validateMapping(path, "", root, rootFields, values); err != nil {
+		return nil, err
+	}
+	cfg := buildConfig(values)
+	if err := resolveSecrets(path, cfg, lookup); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func decodeRoot(path string, data []byte) (*yaml.Node, error) {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return emptyMapping(), nil
+	}
+	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if err == io.EOF {
+			return emptyMapping(), nil
+		}
+		return nil, configErrorf(path, "invalid YAML")
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, configErrorf(path, "invalid YAML")
+		}
+		return nil, configErrorf(path, "invalid YAML")
+	}
+	node := unwrapDocument(&doc)
+	if node == nil || node.Kind == 0 || (node.Kind == yaml.ScalarNode && (node.Tag == "!!null" || node.Value == "")) {
+		return emptyMapping(), nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return nil, configErrorf(path, "invalid YAML")
+	}
+	return node, nil
+}
+
+func unwrapDocument(node *yaml.Node) *yaml.Node {
+	if node == nil {
+		return nil
+	}
+	if node.Kind == yaml.DocumentNode {
+		if len(node.Content) == 0 {
+			return nil
+		}
+		return node.Content[0]
+	}
+	return node
+}
+
+func emptyMapping() *yaml.Node {
+	return &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+}
+
+func validateMapping(file, prefix string, node *yaml.Node, schema map[string]fieldSpec, out map[string]any) error {
+	if node.Kind != yaml.MappingNode {
+		name := prefix
+		if name == "" {
+			return configErrorf(file, "invalid YAML")
+		}
+		return configErrorf(file, "invalid type for key %q: expected mapping", name)
+	}
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		keyNode := node.Content[i]
+		valNode := node.Content[i+1]
+		if keyNode.Kind != yaml.ScalarNode {
+			return configErrorf(file, "invalid YAML")
+		}
+		key := keyNode.Value
+		path := joinPath(prefix, key)
+		if seen[key] {
+			return configErrorf(file, "duplicate key %q", path)
+		}
+		seen[key] = true
+		spec, ok := schema[key]
+		if !ok {
+			return configErrorf(file, "unknown key %q", path)
+		}
+		value, err := validateValue(file, path, valNode, spec)
+		if err != nil {
+			return err
+		}
+		out[key] = value
+	}
+	names := make([]string, 0, len(schema))
+	for name := range schema {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		spec := schema[name]
+		if !spec.required {
+			continue
+		}
+		path := joinPath(prefix, name)
+		if !seen[name] {
+			return configErrorf(file, "missing required key %q", path)
+		}
+		if s, ok := out[name].(string); ok && strings.TrimSpace(s) == "" {
+			return configErrorf(file, "missing required key %q", path)
+		}
+	}
+	return nil
+}
+
+func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, error) {
+	node = derefAlias(node)
+	if node == nil {
+		return nil, configErrorf(file, "invalid YAML")
+	}
+	switch spec.kind {
+	case kindString:
+		s, err := scalarString(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
+	case kindHTTPSURL:
+		s, err := scalarString(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateHTTPSURL(file, path, s); err != nil {
+			return nil, err
+		}
+		return s, nil
+	case kindSecret:
+		s, err := scalarString(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		if !validEnvName(s) {
+			return nil, configErrorf(file, "key %q must reference an environment variable name", path)
+		}
+		return s, nil
+	case kindEnum:
+		s, err := scalarString(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		for _, allowed := range spec.enum {
+			if s == allowed {
+				return s, nil
+			}
+		}
+		return nil, configErrorf(file, "invalid value for key %q", path)
+	case kindStringList:
+		if node.Kind != yaml.SequenceNode {
+			return nil, configErrorf(file, "invalid type for key %q: expected list", path)
+		}
+		items := make([]string, 0, len(node.Content))
+		for i, item := range node.Content {
+			s, err := scalarString(file, fmt.Sprintf("%s[%d]", path, i), item)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, s)
+		}
+		return items, nil
+	case kindMap:
+		child := map[string]any{}
+		if err := validateMapping(file, path, node, spec.fields, child); err != nil {
+			return nil, err
+		}
+		return child, nil
+	case kindMapList:
+		if node.Kind != yaml.SequenceNode {
+			return nil, configErrorf(file, "invalid type for key %q: expected list", path)
+		}
+		items := make([]map[string]any, 0, len(node.Content))
+		for i, item := range node.Content {
+			item = derefAlias(item)
+			child := map[string]any{}
+			itemPath := fmt.Sprintf("%s[%d]", path, i)
+			if err := validateMapping(file, itemPath, item, spec.fields, child); err != nil {
+				return nil, err
+			}
+			items = append(items, child)
+		}
+		return items, nil
+	default:
+		return nil, configErrorf(file, "invalid YAML")
+	}
+}
+
+func scalarString(file, path string, node *yaml.Node) (string, error) {
+	node = derefAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", configErrorf(file, "invalid type for key %q: expected string", path)
+	}
+	switch node.Tag {
+	case "!!str", "":
+		return node.Value, nil
+	case "!!null":
+		return "", configErrorf(file, "invalid type for key %q: expected string", path)
+	default:
+		// Quoted values stay strings. Unquoted numbers, bools and timestamps
+		// are the wrong type for a string key.
+		if node.Style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle|yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
+			return node.Value, nil
+		}
+		return "", configErrorf(file, "invalid type for key %q: expected string", path)
+	}
+}
+
+func derefAlias(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node
+}
+
+func joinPath(prefix, key string) string {
+	if prefix == "" {
+		return key
+	}
+	return prefix + "." + key
+}
+
+func buildConfig(values map[string]any) *Config {
+	cfg := &Config{}
+	if v, ok := values["issuer"].(string); ok {
+		cfg.Issuer = v
+	}
+	if v, ok := values["listen"].(string); ok {
+		cfg.Listen = v
+	}
+	if items, ok := values["clients"].([]map[string]any); ok {
+		for _, item := range items {
+			c := Client{}
+			if v, ok := item["client_id"].(string); ok {
+				c.ID = v
+			}
+			if v, ok := item["redirect_uris"].([]string); ok {
+				c.RedirectURIs = v
+			}
+			if v, ok := item["client_secret_env"].(string); ok {
+				c.SecretEnv = v
+			}
+			cfg.Clients = append(cfg.Clients, c)
+		}
+	}
+	if items, ok := values["connectors"].([]map[string]any); ok {
+		for _, item := range items {
+			c := Connector{}
+			if v, ok := item["name"].(string); ok {
+				c.Name = v
+			}
+			if v, ok := item["issuer"].(string); ok {
+				c.Issuer = v
+			}
+			if v, ok := item["client_id"].(string); ok {
+				c.ClientID = v
+			}
+			if v, ok := item["client_secret_env"].(string); ok {
+				c.ClientSecretEnv = v
+			}
+			if v, ok := item["scopes"].([]string); ok {
+				c.Scopes = v
+			}
+			cfg.Connectors = append(cfg.Connectors, c)
+		}
+	}
+	if m, ok := values["store"].(map[string]any); ok {
+		if v, ok := m["driver"].(string); ok {
+			cfg.Store.Driver = v
+		}
+		if v, ok := m["dsn_env"].(string); ok {
+			cfg.Store.DSNEnv = v
+		}
+	}
+	if m, ok := values["keys"].(map[string]any); ok {
+		if v, ok := m["master_key_env"].(string); ok {
+			cfg.Keys.MasterKeyEnv = v
+		}
+	}
+	return cfg
+}
+
+func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
+	for i := range cfg.Clients {
+		if cfg.Clients[i].SecretEnv == "" {
+			continue
+		}
+		secret, err := readSecret(file, fmt.Sprintf("clients[%d].client_secret_env", i), cfg.Clients[i].SecretEnv, lookup)
+		if err != nil {
+			return err
+		}
+		cfg.Clients[i].Secret = secret
+	}
+	for i := range cfg.Connectors {
+		if cfg.Connectors[i].ClientSecretEnv == "" {
+			continue
+		}
+		secret, err := readSecret(file, fmt.Sprintf("connectors[%d].client_secret_env", i), cfg.Connectors[i].ClientSecretEnv, lookup)
+		if err != nil {
+			return err
+		}
+		cfg.Connectors[i].ClientSecret = secret
+	}
+	if cfg.Store.DSNEnv != "" {
+		secret, err := readSecret(file, "store.dsn_env", cfg.Store.DSNEnv, lookup)
+		if err != nil {
+			return err
+		}
+		cfg.Store.DSN = secret
+	}
+	if cfg.Keys.MasterKeyEnv == "" {
+		return configErrorf(file, "missing required key %q", "keys.master_key_env")
+	}
+	secret, err := readSecret(file, "keys.master_key_env", cfg.Keys.MasterKeyEnv, lookup)
+	if err != nil {
+		return err
+	}
+	cfg.Keys.MasterKey = secret
+	return nil
+}
+
+func readSecret(file, key, envName string, lookup envLookup) (string, error) {
+	value, ok := lookup(envName)
+	if !ok || value == "" {
+		return "", configErrorf(file, "key %q names unset or empty environment variable %q", key, envName)
+	}
+	return value, nil
+}
+
+func validEnvName(name string) bool {
+	return len(name) <= maxEnvNameBytes && envNamePattern.MatchString(name)
+}
+
+func validateHTTPSURL(file, path, value string) error {
+	u, err := url.Parse(value)
+	if err != nil || !u.IsAbs() || u.Scheme != "https" || u.Host == "" {
+		return configErrorf(file, "invalid value for key %q", path)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(value, "#") {
+		return configErrorf(file, "invalid value for key %q", path)
+	}
+	return nil
+}
