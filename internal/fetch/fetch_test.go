@@ -61,6 +61,15 @@ func TestFetch01SuccessReturnsBodyAndHeaders(t *testing.T) {
 	}
 }
 
+func TestCheckURLRefusesInvalidMetadataURL(t *testing.T) {
+	if err := CheckURL("https://client.example.com/client.json"); err != nil {
+		t.Fatalf("valid metadata URL was refused: %v", err)
+	}
+	if err := CheckURL("https://client.example.com/"); !errors.Is(err, ErrInvalidURL) {
+		t.Fatalf("root path err = %v, want ErrInvalidURL", err)
+	}
+}
+
 func TestFetch02URLRulesRefuseWithoutConnecting(t *testing.T) {
 	env := startEnv(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("server received a request for a refused URL")
@@ -103,6 +112,47 @@ func TestFetch03AcceptHeaderAndNon200Status(t *testing.T) {
 	}
 	if sawAccept.Load() != "application/json" {
 		t.Fatalf("Accept = %v", sawAccept.Load())
+	}
+	code, ok := StatusCode(err)
+	if !ok || code != http.StatusNotFound {
+		t.Fatalf("StatusCode = %d, %v, want 404", code, ok)
+	}
+	var status *StatusError
+	if !errors.As(err, &status) || status.Code != http.StatusNotFound {
+		t.Fatalf("err = %v, want StatusError 404", err)
+	}
+}
+
+func TestFetchStatusErrorReports5xx(t *testing.T) {
+	env := startEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusBadGateway)
+	}))
+	_, err := env.client.Fetch(context.Background(), env.docURL())
+	if !errors.Is(err, ErrStatus) {
+		t.Fatalf("err = %v, want ErrStatus", err)
+	}
+	code, ok := StatusCode(err)
+	if !ok || code != http.StatusBadGateway {
+		t.Fatalf("StatusCode = %d, %v, want 502", code, ok)
+	}
+}
+
+func TestNewWithOptionsUsesSuppliedDialer(t *testing.T) {
+	env := startEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	client := NewWithOptions(Options{
+		Resolver:  env.resolver,
+		Dial:      env.dial.DialContext,
+		TLSConfig: &tls.Config{RootCAs: env.roots, MinVersion: tls.VersionTLS12},
+	})
+	got, err := client.Fetch(context.Background(), env.docURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Body) != `{"ok":true}` {
+		t.Fatalf("body = %s", got.Body)
 	}
 }
 

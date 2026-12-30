@@ -70,6 +70,8 @@ type Config struct {
 	Listen     string
 	Clients    []Client
 	Registry   *clients.Registry
+	CIMD       clients.Policy
+	Resolver   *clients.Resolver
 	Connectors []Connector
 	Store      Store
 	Keys       Keys
@@ -116,6 +118,17 @@ var keysFields = map[string]fieldSpec{
 	"algorithm":      {kind: kindEnum, enum: []string{"rs256", "es256", "eddsa"}},
 }
 
+var cimdAllowlistFields = map[string]fieldSpec{
+	"url":           {kind: kindString, required: true},
+	"redirect_uris": {kind: kindStringList},
+}
+
+var cimdFields = map[string]fieldSpec{
+	"mode":      {kind: kindString},
+	"allowlist": {kind: kindMapList, fields: cimdAllowlistFields},
+	"patterns":  {kind: kindStringList},
+}
+
 var rootFields = map[string]fieldSpec{
 	"issuer":     {kind: kindHTTPSURL, required: true},
 	"listen":     {kind: kindString},
@@ -123,6 +136,7 @@ var rootFields = map[string]fieldSpec{
 	"connectors": {kind: kindMapList, fields: connectorFields},
 	"store":      {kind: kindMap, fields: storeFields},
 	"keys":       {kind: kindMap, required: true, fields: keysFields},
+	"cimd":       {kind: kindMap, fields: cimdFields},
 }
 
 type envLookup func(string) (string, bool)
@@ -199,6 +213,15 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 	}
 	cfg.Registry = reg
 	cfg.Clients = registryClients(reg, cfg.Clients)
+	resolver, err := clients.NewResolver(clients.ResolverOptions{
+		Static: reg,
+		Policy: cfg.CIMD,
+	})
+	if err != nil {
+		return nil, configErrorf(path, "%s", err.Error())
+	}
+	cfg.Resolver = resolver
+	cfg.CIMD = clients.NormalizePolicy(cfg.CIMD)
 	return cfg, nil
 }
 
@@ -216,6 +239,9 @@ func registryClients(reg *clients.Registry, list []Client) []Client {
 
 func validateClients(file string, cfg *Config) error {
 	if err := clients.ValidateStatic(cfg.Clients); err != nil {
+		return configErrorf(file, "%s", err.Error())
+	}
+	if err := clients.ValidatePolicy(cfg.CIMD); err != nil {
 		return configErrorf(file, "%s", err.Error())
 	}
 	return nil
@@ -519,6 +545,27 @@ func buildConfig(values map[string]any) *Config {
 	}
 	if cfg.Keys.Algorithm == "" {
 		cfg.Keys.Algorithm = "rs256"
+	}
+	if m, ok := values["cimd"].(map[string]any); ok {
+		if v, ok := m["mode"].(string); ok {
+			cfg.CIMD.Mode = v
+			cfg.CIMD.ModeSet = true
+		}
+		if items, ok := m["allowlist"].([]map[string]any); ok {
+			for _, item := range items {
+				entry := clients.AllowlistEntry{}
+				if v, ok := item["url"].(string); ok {
+					entry.URL = v
+				}
+				if v, ok := item["redirect_uris"].([]string); ok {
+					entry.RedirectURIs = v
+				}
+				cfg.CIMD.Allowlist = append(cfg.CIMD.Allowlist, entry)
+			}
+		}
+		if v, ok := m["patterns"].([]string); ok {
+			cfg.CIMD.Patterns = v
+		}
 	}
 	return cfg
 }
