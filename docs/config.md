@@ -2,6 +2,30 @@
 
 Poorter reads one YAML config file. Secrets are never written in that file. Each secret is the name of an environment variable.
 
+## Client ID Metadata Documents
+
+```yaml
+cimd:
+  mode: allowlist
+  allowlist:
+    - url: https://client.example.com/oauth.json
+      redirect_uris:
+        - http://127.0.0.1/callback
+```
+
+`cimd.mode` is `allowlist` or `pattern`. When `cimd.mode` is omitted, the mode is `allowlist`. Any other value, including `open`, is refused.
+
+In `allowlist` mode a `client_id` that starts with `https://` is accepted only when it exactly equals an allowlist `url`. A redirect URI is accepted only when it is listed for that entry and listed in the fetched document.
+
+In `pattern` mode the host of the CIMD URL must match one `cimd.patterns` entry. `*.example.com` matches `client.example.com` and does not match `evilexample.com`. A bare `*` pattern is refused.
+
+```yaml
+cimd:
+  mode: pattern
+  patterns:
+    - "*.example.com"
+```
+
 ## Store
 
 ```yaml
