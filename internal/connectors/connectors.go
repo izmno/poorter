@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/fetch"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
@@ -55,8 +56,17 @@ type Identity struct {
 // Connector starts upstream sign-in and finishes it with a verified identity.
 type Connector interface {
 	Name() string
+	Issuer() string
+	CallbackIssRequired(ctx context.Context) (bool, error)
 	Start(ctx context.Context, pending oauth.PendingAuthorization) (StartResult, error)
 	Finish(ctx context.Context, rec store.UpstreamState, code string) (Identity, error)
+}
+
+// BoundSubject returns the authorization-code subject for an upstream
+// identity. The value binds the connector, issuer, and upstream subject so
+// the same claim from two providers cannot collide.
+func BoundSubject(connector, issuer, subject string) string {
+	return connector + "\n" + issuer + "\n" + subject
 }
 
 // StartResult is the upstream redirect produced when sign-in starts.
@@ -171,6 +181,14 @@ func (h *Handler) BeginSignIn(w http.ResponseWriter, r *http.Request, pending oa
 		writeErrorPage(w, http.StatusBadRequest)
 		return
 	}
+	if !oauth.ConsentAllows(pending.Client) {
+		if h.completer != nil {
+			h.completer.RedirectAuthorizationError(w, pending, "consent_required", "consent is required")
+			return
+		}
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
 	conn := h.connectors[h.order[0]]
 	started, err := conn.Start(r.Context(), pending)
 	if err != nil {
@@ -193,6 +211,7 @@ func (h *Handler) BeginSignIn(w http.ResponseWriter, r *http.Request, pending oa
 		Resource:       encodeResources(pending.Resources),
 		Scope:          pending.Scope,
 		ClientNonce:    pending.Nonce,
+		PreApproved:    pending.Client.PreApproved,
 		CreatedAt:      now,
 		ExpiresAt:      now.Add(stateLifetime),
 	}
@@ -266,6 +285,11 @@ func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Con
 		return
 	}
 
+	if err := h.checkCallbackIss(r.Context(), conn, query.Get("iss"), query.Has("iss")); err != nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+
 	consumed, err := h.states.ConsumeUpstreamState(r.Context(), rec.StateHash, now)
 	if err != nil {
 		writeErrorPage(w, http.StatusBadRequest)
@@ -293,7 +317,21 @@ func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Con
 		return
 	}
 	clearCookie(w)
-	h.completer.CompleteAuthorization(w, r, pending, identity.Subject)
+	h.completer.CompleteAuthorization(w, r, pending, BoundSubject(conn.Name(), identity.Issuer, identity.Subject))
+}
+
+func (h *Handler) checkCallbackIss(ctx context.Context, conn Connector, iss string, hasIss bool) error {
+	if hasIss && iss != conn.Issuer() {
+		return errCallbackIss
+	}
+	required, err := conn.CallbackIssRequired(ctx)
+	if err != nil {
+		return err
+	}
+	if required && (!hasIss || iss == "") {
+		return errCallbackIss
+	}
+	return nil
 }
 
 func (h *Handler) finishClientError(w http.ResponseWriter, pending oauth.PendingAuthorization, upstreamErr string) {
@@ -319,6 +357,7 @@ func pendingFromState(rec store.UpstreamState) oauth.PendingAuthorization {
 		Resources:     decodeResources(rec.Resource),
 		Scope:         rec.Scope,
 		Nonce:         rec.ClientNonce,
+		Client:        clients.Client{ID: rec.ClientID, PreApproved: rec.PreApproved},
 	}
 }
 
@@ -422,4 +461,5 @@ func (e constError) Error() string { return string(e) }
 const (
 	errUnknownType   constError = "unknown connector type"
 	errDuplicateName constError = "duplicate connector name"
+	errCallbackIss   constError = "callback issuer mismatch"
 )

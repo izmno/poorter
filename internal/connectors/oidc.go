@@ -28,6 +28,7 @@ type discoveryDocument struct {
 	AuthorizationEndpoint string `json:"authorization_endpoint"`
 	TokenEndpoint         string `json:"token_endpoint"`
 	JWKSURI               string `json:"jwks_uri"`
+	IssParameterSupported bool   `json:"authorization_response_iss_parameter_supported"`
 }
 
 type tokenResponse struct {
@@ -63,6 +64,16 @@ func newOIDCConnector(cfg Config, issuer string, fetcher Fetcher, now func() tim
 }
 
 func (c *oidcConnector) Name() string { return c.cfg.Name }
+
+func (c *oidcConnector) Issuer() string { return c.cfg.Issuer }
+
+func (c *oidcConnector) CallbackIssRequired(ctx context.Context) (bool, error) {
+	doc, err := c.discover(ctx)
+	if err != nil {
+		return false, err
+	}
+	return doc.IssParameterSupported, nil
+}
 
 func (c *oidcConnector) Start(ctx context.Context, pending oauth.PendingAuthorization) (StartResult, error) {
 	doc, err := c.discover(ctx)
@@ -119,15 +130,29 @@ func (c *oidcConnector) Finish(ctx context.Context, rec store.UpstreamState, cod
 	if err != nil {
 		return Identity{}, err
 	}
-	subject, _ := claimString(claims, c.cfg.SubjectClaim)
-	if subject == "" {
-		return Identity{}, fmt.Errorf("upstream id token is missing a subject")
+	subject, err := subjectFromClaims(claims, c.cfg.SubjectClaim, c.cfg.EmailClaim)
+	if err != nil {
+		return Identity{}, err
 	}
 	return Identity{
 		Issuer:  c.cfg.Issuer,
 		Subject: subject,
 		Claims:  claims,
 	}, nil
+}
+
+func subjectFromClaims(claims map[string]any, subjectClaim, emailClaim string) (string, error) {
+	subject, _ := claimString(claims, subjectClaim)
+	if subject == "" {
+		return "", fmt.Errorf("upstream id token is missing a subject")
+	}
+	if subjectClaim == emailClaim || subjectClaim == "email" {
+		verified, _ := claims["email_verified"].(bool)
+		if !verified {
+			return "", fmt.Errorf("upstream email subject is not verified")
+		}
+	}
+	return subject, nil
 }
 
 func (c *oidcConnector) discover(ctx context.Context) (discoveryDocument, error) {

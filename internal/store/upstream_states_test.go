@@ -57,6 +57,7 @@ func TestConsumeUpstreamStateIsAtomic(t *testing.T) {
 				CodeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				Resource:      "[]",
 				Scope:         "openid",
+				PreApproved:   true,
 				CreatedAt:     now,
 				ExpiresAt:     now.Add(10 * time.Minute),
 			}
@@ -67,7 +68,7 @@ func TestConsumeUpstreamStateIsAtomic(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.Connector != "corp" {
+			if got.Connector != "corp" || !got.PreApproved {
 				t.Fatalf("consumed = %+v", got)
 			}
 			if _, err := st.ConsumeUpstreamState(context.Background(), rec.StateHash, now.Add(2*time.Minute)); err != ErrUpstreamStateConsumed {

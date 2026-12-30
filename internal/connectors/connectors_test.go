@@ -210,8 +210,9 @@ func TestCONN04And05CallbackCompletesWithCode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(stored) != 1 || stored[0].Subject != "u-123" {
-				t.Fatalf("stored = %+v", stored)
+			wantSubject := BoundSubject("corp", env.up.issuer, "u-123")
+			if len(stored) != 1 || stored[0].Subject != wantSubject {
+				t.Fatalf("stored = %+v, want subject %q", stored, wantSubject)
 			}
 		})
 	}
@@ -495,6 +496,181 @@ func migratedStore(t *testing.T, driver string) *store.SQLStore {
 		t.Fatal(err)
 	}
 	return st
+}
+
+func TestConsentGateStaticClientGetsCode(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	upstream, cookie, start := env.startSignIn("xyz")
+	if start.Code != http.StatusFound || !strings.HasPrefix(start.Header().Get("Location"), env.up.issuer+"/authorize?") {
+		t.Fatalf("static client did not start upstream sign-in: %d %q", start.Code, start.Header().Get("Location"))
+	}
+	code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	rec := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), cookie)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback status = %d body %s", rec.Code, rec.Body.String())
+	}
+	if parseQuery(t, rec.Header().Get("Location")).Get("code") == "" {
+		t.Fatal("pre-approved client did not receive a code")
+	}
+}
+
+func TestConsentGateCIMDClientGetsConsentRequired(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	cimdID := "https://client.example.com/oauth.json"
+	env.handler = consentMux(t, env, clients.Client{
+		ID:           cimdID,
+		RedirectURIs: []string{testRedirect},
+		CIMD:         true,
+		PreApproved:  false,
+	})
+	q := url.Values{}
+	q.Set("response_type", "code")
+	q.Set("client_id", cimdID)
+	q.Set("redirect_uri", testRedirect)
+	q.Set("code_challenge", testChallenge)
+	q.Set("code_challenge_method", "S256")
+	q.Set("state", "xyz")
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/authorize?"+q.Encode(), nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	loc := rec.Header().Get("Location")
+	if strings.HasPrefix(loc, env.up.issuer) {
+		t.Fatal("CIMD client was sent upstream")
+	}
+	parsed := parseQuery(t, loc)
+	if parsed.Get("error") != "consent_required" {
+		t.Fatalf("error = %q, want consent_required", parsed.Get("error"))
+	}
+	if parsed.Get("state") != "xyz" {
+		t.Fatalf("state = %q", parsed.Get("state"))
+	}
+	if parsed.Get("iss") != testIssuer {
+		t.Fatalf("iss = %q", parsed.Get("iss"))
+	}
+	stored, err := env.store.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 0 {
+		t.Fatal("CIMD client stored an authorization code")
+	}
+	states, err := env.store.ListUpstreamStates(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(states) != 0 {
+		t.Fatal("CIMD client started upstream state")
+	}
+}
+
+func TestEmailSubjectRequiresVerifiedEmail(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	conn, err := newOIDCConnector(Config{
+		Name:         "corp",
+		Type:         "oidc",
+		Issuer:       env.up.issuer,
+		ClientID:     env.up.clientID,
+		ClientSecret: env.up.clientSecret,
+		Scopes:       []string{"openid", "email"},
+		SubjectClaim: "email",
+		EmailClaim:   "email",
+	}, testIssuer, env.conn.connectors["corp"].(*oidcConnector).fetch, env.clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.conn.connectors["corp"] = conn
+	env.up.mu.Lock()
+	env.up.emailVerified = false
+	env.up.mu.Unlock()
+	upstream, cookie, _ := env.startSignIn("xyz")
+	code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	rec := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), cookie)
+	assertErrorPage(t, rec, http.StatusBadRequest)
+}
+
+func TestCallbackIssMismatchRefused(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	upstream, cookie, _ := env.startSignIn("xyz")
+	code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	rec := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state"))+"&iss="+url.QueryEscape("https://other.example.com"), cookie)
+	assertErrorPage(t, rec, http.StatusBadRequest)
+}
+
+func TestCallbackIssRequiredWhenDiscoverySaysSo(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	env.up.mu.Lock()
+	env.up.issRequired = true
+	env.up.mu.Unlock()
+	upstream, cookie, _ := env.startSignIn("xyz")
+	code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	missing := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), cookie)
+	assertErrorPage(t, missing, http.StatusBadRequest)
+
+	env2 := startEnv(t, store.DriverSQLite)
+	env2.up.mu.Lock()
+	env2.up.issRequired = true
+	env2.up.mu.Unlock()
+	upstream2, cookie2, _ := env2.startSignIn("xyz")
+	code2 := env2.up.issueCode(upstream2.Get("code_challenge"), upstream2.Get("nonce"))
+	ok := env2.callback("corp", "code="+url.QueryEscape(code2)+"&state="+url.QueryEscape(upstream2.Get("state"))+"&iss="+url.QueryEscape(env2.up.issuer), cookie2)
+	if ok.Code != http.StatusFound {
+		t.Fatalf("matching iss status = %d body %s", ok.Code, ok.Body.String())
+	}
+}
+
+func TestMultiAudienceRequiresAzp(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	env.up.mu.Lock()
+	env.up.multiAud = true
+	env.up.mu.Unlock()
+	assertBadToken(t, env)
+
+	env2 := startEnv(t, store.DriverSQLite)
+	env2.up.mu.Lock()
+	env2.up.multiAud = true
+	env2.up.tokenAzp = env2.up.clientID
+	env2.up.mu.Unlock()
+	upstream, cookie, _ := env2.startSignIn("xyz")
+	code := env2.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	rec := env2.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), cookie)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("azp match status = %d body %s", rec.Code, rec.Body.String())
+	}
+}
+
+type fixedResolver struct {
+	client clients.Client
+}
+
+func (f fixedResolver) Authorize(_ context.Context, clientID, redirectURI string) clients.AuthorizeResult {
+	if clientID != f.client.ID {
+		return clients.AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
+	}
+	if redirectURI == "" && len(f.client.RedirectURIs) == 1 {
+		redirectURI = f.client.RedirectURIs[0]
+	}
+	if redirectURI != f.client.RedirectURIs[0] {
+		return clients.AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
+	}
+	return clients.AuthorizeResult{Client: f.client, RedirectURI: redirectURI}
+}
+
+func consentMux(t *testing.T, env *testEnv, client clients.Client) http.Handler {
+	t.Helper()
+	oauthHandler := oauth.New(oauth.Options{
+		Issuer:      testIssuer,
+		Clients:     fixedResolver{client: client},
+		Codes:       env.store,
+		BeginSignIn: env.conn.BeginSignIn,
+		Now:         env.clock.Now,
+	})
+	env.conn.SetCompleter(oauthHandler)
+	mux := http.NewServeMux()
+	mux.Handle("/authorize", oauthHandler)
+	mux.Handle("/callback/", env.conn)
+	return mux
 }
 
 func newMySQLDatabase(t *testing.T) string {

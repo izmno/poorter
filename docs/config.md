@@ -17,7 +17,9 @@ connectors:
       - email
 ```
 
-Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. The client secret is read from the named environment variable and is never written in the config file.
+Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. `sub` is the recommended subject claim. When `subject_claim` is `email`, the upstream ID token must contain `email_verified=true`. The stored authorization-code subject binds the connector, issuer, and upstream subject. The client secret is read from the named environment variable and is never written in the config file.
+
+Until consent (CP-020) lands, Poorter issues an authorization code only for an operator-listed static client. Any other client, including a CIMD client, is redirected to its validated redirect URI with `error=consent_required`. That decision lives in `oauth.ConsentAllows`, which CP-020 replaces with a real consent step.
 
 ## Client ID Metadata Documents
 

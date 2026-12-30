@@ -74,10 +74,16 @@ func validateIDToken(raw, issuer, audience, nonce string, keys jwkSet, now time.
 	if iss != issuer {
 		return nil, fmt.Errorf("id token issuer mismatch")
 	}
+	audiences := audienceValues(claims["aud"])
 	if !audienceContains(claims["aud"], audience) {
 		return nil, fmt.Errorf("id token audience mismatch")
 	}
-	if azp, ok := claims["azp"].(string); ok && azp != "" && azp != audience {
+	azp, _ := claims["azp"].(string)
+	if len(audiences) > 1 {
+		if azp == "" || azp != audience {
+			return nil, fmt.Errorf("id token authorized party mismatch")
+		}
+	} else if azp != "" && azp != audience {
 		return nil, fmt.Errorf("id token authorized party mismatch")
 	}
 	gotNonce, _ := claims["nonce"].(string)
@@ -231,15 +237,30 @@ func ed25519PublicKey(key jwk) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(xBytes), nil
 }
 
-func audienceContains(aud any, want string) bool {
+func audienceValues(aud any) []string {
 	switch value := aud.(type) {
 	case string:
-		return value == want
+		if value == "" {
+			return nil
+		}
+		return []string{value}
 	case []any:
+		var out []string
 		for _, item := range value {
-			if s, ok := item.(string); ok && s == want {
-				return true
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
 			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func audienceContains(aud any, want string) bool {
+	for _, value := range audienceValues(aud) {
+		if value == want {
+			return true
 		}
 	}
 	return false

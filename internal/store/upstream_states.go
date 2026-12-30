@@ -24,6 +24,7 @@ type UpstreamState struct {
 	Resource       string
 	Scope          string
 	ClientNonce    string
+	PreApproved    bool
 	CreatedAt      time.Time
 	ExpiresAt      time.Time
 	ConsumedAt     time.Time
@@ -47,10 +48,14 @@ func (s *SQLStore) InsertUpstreamState(ctx context.Context, rec UpstreamState) e
 	if rec.HasClientState {
 		hasState = 1
 	}
+	preApproved := 0
+	if rec.PreApproved {
+		preApproved = 1
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO poorter_upstream_states (
-		state_hash, connector, cookie_hash, pkce_verifier, nonce, client_id, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, client_nonce, created_at, expires_at, consumed_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-		rec.StateHash, rec.Connector, rec.CookieHash, rec.PKCEVerifier, rec.Nonce, rec.ClientID, rec.RedirectURI, rec.ClientState, hasState, rec.CodeChallenge, rec.Resource, rec.Scope, rec.ClientNonce,
+		state_hash, connector, cookie_hash, pkce_verifier, nonce, client_id, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, client_nonce, pre_approved, created_at, expires_at, consumed_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		rec.StateHash, rec.Connector, rec.CookieHash, rec.PKCEVerifier, rec.Nonce, rec.ClientID, rec.RedirectURI, rec.ClientState, hasState, rec.CodeChallenge, rec.Resource, rec.Scope, rec.ClientNonce, preApproved,
 		formatAuthorizationCodeTime(rec.CreatedAt), formatAuthorizationCodeTime(rec.ExpiresAt))
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot store upstream state: %w", err), s.dsn)
@@ -114,7 +119,7 @@ func (s *SQLStore) ListUpstreamStates(ctx context.Context) ([]UpstreamState, err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT state_hash, connector, cookie_hash, pkce_verifier, nonce, client_id, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, client_nonce, created_at, expires_at, consumed_at FROM poorter_upstream_states`)
+	rows, err := s.db.QueryContext(ctx, `SELECT state_hash, connector, cookie_hash, pkce_verifier, nonce, client_id, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, client_nonce, pre_approved, created_at, expires_at, consumed_at FROM poorter_upstream_states`)
 	if err != nil {
 		return nil, sanitizeError(err, s.dsn)
 	}
@@ -135,7 +140,7 @@ func (s *SQLStore) ListUpstreamStates(ctx context.Context) ([]UpstreamState, err
 }
 
 func (s *SQLStore) lookupUpstreamState(ctx context.Context, stateHash string) (UpstreamState, bool, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT state_hash, connector, cookie_hash, pkce_verifier, nonce, client_id, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, client_nonce, created_at, expires_at, consumed_at FROM poorter_upstream_states WHERE state_hash = ?`, stateHash)
+	row := s.db.QueryRowContext(ctx, `SELECT state_hash, connector, cookie_hash, pkce_verifier, nonce, client_id, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, client_nonce, pre_approved, created_at, expires_at, consumed_at FROM poorter_upstream_states WHERE state_hash = ?`, stateHash)
 	rec, err := scanUpstreamState(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UpstreamState{}, false, nil
@@ -150,13 +155,15 @@ func scanUpstreamState(row authorizationCodeScanner) (UpstreamState, error) {
 	var (
 		rec              UpstreamState
 		hasState         int
+		preApproved      int
 		created, expires string
 		consumed         sql.NullString
 	)
-	if err := row.Scan(&rec.StateHash, &rec.Connector, &rec.CookieHash, &rec.PKCEVerifier, &rec.Nonce, &rec.ClientID, &rec.RedirectURI, &rec.ClientState, &hasState, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.ClientNonce, &created, &expires, &consumed); err != nil {
+	if err := row.Scan(&rec.StateHash, &rec.Connector, &rec.CookieHash, &rec.PKCEVerifier, &rec.Nonce, &rec.ClientID, &rec.RedirectURI, &rec.ClientState, &hasState, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.ClientNonce, &preApproved, &created, &expires, &consumed); err != nil {
 		return UpstreamState{}, err
 	}
 	rec.HasClientState = hasState != 0
+	rec.PreApproved = preApproved != 0
 	var err error
 	rec.CreatedAt, err = parseStoredTime(created)
 	if err != nil {

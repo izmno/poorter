@@ -92,6 +92,14 @@ type PendingAuthorization struct {
 // charge of completing the request.
 type BeginSignInFunc func(w http.ResponseWriter, r *http.Request, pending PendingAuthorization)
 
+// ConsentAllows reports whether a validated authorization may continue
+// without an interactive consent step. Until CP-020 lands, only an
+// operator-listed static client (PreApproved) is allowed. CP-020 replaces
+// this function with a real consent decision.
+func ConsentAllows(client clients.Client) bool {
+	return client.PreApproved
+}
+
 // AllowResourceFunc reports whether a syntactically valid resource URI is
 // allowed. A nil function means syntactic checks only.
 type AllowResourceFunc func(resource string) bool
@@ -255,6 +263,10 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		Client:        resolved.Client,
 	}
 	if h.beginSignIn != nil {
+		if !ConsentAllows(pending.Client) {
+			h.redirectError(w, pending.RedirectURI, "consent_required", "consent is required", pending.ClientState, pending.HasState)
+			return
+		}
 		h.beginSignIn(w, r, pending)
 		return
 	}
@@ -272,8 +284,8 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 // CompleteAuthorization issues a Poorter authorization code for a pending
-// request and redirects to the client. Code issuance currently has no
-// consent gate.
+// request and redirects to the client. Until CP-020 lands, ConsentAllows
+// is the fail-closed gate: only a pre-approved client receives a code.
 func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string) {
 	setAuthorizeHeaders(w)
 	if strings.TrimSpace(subject) == "" {
@@ -283,6 +295,10 @@ func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, 
 	client := pending.Client
 	if client.ID == "" {
 		client.ID = pending.ClientID
+	}
+	if !ConsentAllows(client) {
+		h.redirectError(w, pending.RedirectURI, "consent_required", "consent is required", pending.ClientState, pending.HasState)
+		return
 	}
 	resolved := clients.AuthorizeResult{Client: client, RedirectURI: pending.RedirectURI}
 	code, err := h.issueCode(r.Context(), resolved, pending.CodeChallenge, pending.Resources, pending.Scope, pending.Nonce, subject)

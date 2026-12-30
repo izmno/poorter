@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS poorter_upstream_states (
 	resource TEXT NOT NULL,
 	scope TEXT NOT NULL,
 	client_nonce TEXT NOT NULL,
+	pre_approved INTEGER NOT NULL,
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
 	consumed_at TEXT NULL

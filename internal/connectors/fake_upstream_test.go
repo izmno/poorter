@@ -50,6 +50,10 @@ type fakeUpstream struct {
 	tokenAud      string
 	tokenExp      time.Time
 	wrongSig      bool
+	issRequired   bool
+	multiAud      bool
+	tokenAzp      string
+	emailVerified any
 	codes         map[string]issuedCode
 	lastAccess    string
 	lastIDToken   string
@@ -106,13 +110,18 @@ func (u *fakeUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		u.discoveryHits.Add(1)
 		u.mu.Lock()
 		iss := u.discoveryIss
+		issRequired := u.issRequired
 		u.mu.Unlock()
-		writeJSON(w, map[string]any{
+		doc := map[string]any{
 			"issuer":                 iss,
 			"authorization_endpoint": u.issuer + "/authorize",
 			"token_endpoint":         u.issuer + "/token",
 			"jwks_uri":               u.issuer + "/jwks",
-		})
+		}
+		if issRequired {
+			doc["authorization_response_iss_parameter_supported"] = true
+		}
+		writeJSON(w, doc)
 	case "/jwks":
 		writeJSON(w, map[string]any{"keys": []any{rsaJWK(u.key.PublicKey, u.kid)}})
 	case "/token":
@@ -164,9 +173,12 @@ func (u *fakeUpstream) serveToken(w http.ResponseWriter, r *http.Request) {
 		exp = u.tokenExp
 	}
 	wrongSig := u.wrongSig
+	multiAud := u.multiAud
+	azp := u.tokenAzp
+	emailVerified := u.emailVerified
 	u.mu.Unlock()
 
-	idToken := signRS256(u.t, u.key, u.kid, map[string]any{
+	claims := map[string]any{
 		"iss":   iss,
 		"sub":   u.subject,
 		"aud":   aud,
@@ -175,7 +187,17 @@ func (u *fakeUpstream) serveToken(w http.ResponseWriter, r *http.Request) {
 		"nonce": nonce,
 		"email": "user@example.com",
 		"name":  "Example User",
-	})
+	}
+	if multiAud {
+		claims["aud"] = []string{aud, "other-audience"}
+	}
+	if azp != "" {
+		claims["azp"] = azp
+	}
+	if emailVerified != nil {
+		claims["email_verified"] = emailVerified
+	}
+	idToken := signRS256(u.t, u.key, u.kid, claims)
 	if wrongSig {
 		idToken = idToken[:len(idToken)-4] + "xxxx"
 	}
