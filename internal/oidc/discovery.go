@@ -4,6 +4,7 @@ import "github.com/izmno/poorter/internal/clients"
 
 type discoveryDocumentBody struct {
 	Issuer                            string   `json:"issuer"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
 	JWKSURI                           string   `json:"jwks_uri"`
 	ResponseTypesSupported            []string `json:"response_types_supported"`
 	SubjectTypesSupported             []string `json:"subject_types_supported"`
@@ -18,6 +19,7 @@ func discoveryDocument(issuer, jwksURI string) discoveryDocumentBody {
 	supported, _ := clients.AuthorizationServerMetadata()["client_id_metadata_document_supported"].(bool)
 	return discoveryDocumentBody{
 		Issuer:                            issuer,
+		AuthorizationEndpoint:             issuer + "/authorize",
 		JWKSURI:                           jwksURI,
 		ResponseTypesSupported:            []string{"code"},
 		SubjectTypesSupported:             []string{"public"},

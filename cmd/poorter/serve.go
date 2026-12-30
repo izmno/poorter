@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/izmno/poorter/internal/keys"
+	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
 )
@@ -76,10 +78,7 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	if addr == "" {
 		addr = defaultListen
 	}
-	handler := newServeHandler(oidc.New(oidc.Options{
-		Issuer: cfg.Issuer,
-		Keys:   db,
-	}), db, cfg.Keys.MasterKey, newMetrics())
+	handler := newServeHandler(protocolHandler(cfg, db), db, cfg.Keys.MasterKey, newMetrics())
 	server := newHTTPServer(addr, handler)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -118,6 +117,47 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 		}
 		return 0
 	}
+}
+
+func protocolHandler(cfg *Config, db *store.SQLStore) http.Handler {
+	oidcHandler := oidc.New(oidc.Options{
+		Issuer: cfg.Issuer,
+		Keys:   db,
+	})
+	oauthHandler := oauth.New(oauth.Options{
+		Issuer:  cfg.Issuer,
+		Clients: cfg.Resolver,
+		Codes:   db,
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/authorize", oauthHandler)
+	mux.Handle("/", oidcHandler)
+	if prefix := issuerMountPath(cfg.Issuer); prefix != "" {
+		mux.Handle(prefix+"/authorize", oauthHandler)
+	}
+	return mux
+}
+
+func issuerMountPath(issuer string) string {
+	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
+	if issuer == "" {
+		return ""
+	}
+	const marker = "://"
+	i := strings.Index(issuer, marker)
+	if i < 0 {
+		return ""
+	}
+	rest := issuer[i+len(marker):]
+	slash := strings.Index(rest, "/")
+	if slash < 0 {
+		return ""
+	}
+	path := strings.TrimSuffix(rest[slash:], "/")
+	if path == "" || path == "/" {
+		return ""
+	}
+	return path
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

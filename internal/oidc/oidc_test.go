@@ -58,7 +58,10 @@ func TestDiscoveryDocument(t *testing.T) {
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
 	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
 	assertContainsAll(t, body["scopes_supported"], []string{"openid", "profile", "email", "offline_access"})
-	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint"} {
+	if body["authorization_endpoint"] != testIssuer+"/authorize" {
+		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
+	}
+	for _, missing := range []string{"token_endpoint", "userinfo_endpoint", "revocation_endpoint"} {
 		if _, ok := body[missing]; ok {
 			t.Fatalf("discovery listed %s", missing)
 		}
@@ -481,6 +484,21 @@ func newOIDCMySQLDatabase(t *testing.T) string {
 		return adminDSN + name
 	}
 	return strings.TrimRight(adminDSN, "/") + "/" + name
+}
+
+func TestDiscoveryAuthorizationEndpoint(t *testing.T) {
+	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, discoveryPath, nil)
+	req.Host = "evil.example.com"
+	h.ServeHTTP(rec, req)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["authorization_endpoint"] != testIssuer+"/authorize" {
+		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
+	}
 }
 
 func TestDiscoveryRepeatedGETIsStable(t *testing.T) {
