@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,7 @@ const (
 	kindEnum
 	kindHTTPSURL
 	kindBool
+	kindInt
 )
 
 type fieldSpec struct {
@@ -78,6 +80,7 @@ type Config struct {
 	Audience               string
 	AccessTokenLifetime    time.Duration
 	AccessTokenLifetimeRaw string
+	TokenRateLimit         int
 	Clients                []Client
 	Registry               *clients.Registry
 	CIMD                   clients.Policy
@@ -149,6 +152,7 @@ var rootFields = map[string]fieldSpec{
 	"listen":                {kind: kindString},
 	"audience":              {kind: kindHTTPSURL},
 	"access_token_lifetime": {kind: kindString},
+	"token_rate_limit":      {kind: kindInt},
 	"clients":               {kind: kindMapList, fields: clientFields},
 	"connectors":            {kind: kindMapList, fields: connectorFields},
 	"store":                 {kind: kindMap, fields: storeFields},
@@ -396,6 +400,12 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 			return nil, err
 		}
 		return b, nil
+	case kindInt:
+		n, err := scalarInt(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		return n, nil
 	case kindSecret:
 		s, err := scalarString(file, path, node)
 		if err != nil {
@@ -453,6 +463,18 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 	default:
 		return nil, configErrorf(file, "invalid YAML")
 	}
+}
+
+func scalarInt(file, path string, node *yaml.Node) (int, error) {
+	node = derefAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!int" {
+		return 0, configErrorf(file, "invalid type for key %q: expected int", path)
+	}
+	n, err := strconv.Atoi(node.Value)
+	if err != nil {
+		return 0, configErrorf(file, "invalid value for key %q", path)
+	}
+	return n, nil
 }
 
 func scalarBool(file, path string, node *yaml.Node) (bool, error) {
@@ -517,6 +539,9 @@ func buildConfig(values map[string]any) *Config {
 	}
 	if v, ok := values["access_token_lifetime"].(string); ok {
 		cfg.AccessTokenLifetimeRaw = v
+	}
+	if v, ok := values["token_rate_limit"].(int); ok {
+		cfg.TokenRateLimit = v
 	}
 	if items, ok := values["clients"].([]map[string]any); ok {
 		for _, item := range items {
@@ -630,13 +655,19 @@ func validateTokenSettings(file string, cfg *Config) error {
 	raw := strings.TrimSpace(cfg.AccessTokenLifetimeRaw)
 	if raw == "" {
 		cfg.AccessTokenLifetime = 10 * time.Minute
-		return nil
+	} else {
+		lifetime, err := time.ParseDuration(raw)
+		if err != nil || lifetime < time.Minute || lifetime > time.Hour {
+			return configErrorf(file, "invalid value for key %q", "access_token_lifetime")
+		}
+		cfg.AccessTokenLifetime = lifetime
 	}
-	lifetime, err := time.ParseDuration(raw)
-	if err != nil || lifetime <= 0 {
-		return configErrorf(file, "invalid value for key %q", "access_token_lifetime")
+	if cfg.TokenRateLimit == 0 {
+		cfg.TokenRateLimit = 60
 	}
-	cfg.AccessTokenLifetime = lifetime
+	if cfg.TokenRateLimit < 1 || cfg.TokenRateLimit > 10000 {
+		return configErrorf(file, "invalid value for key %q", "token_rate_limit")
+	}
 	return nil
 }
 

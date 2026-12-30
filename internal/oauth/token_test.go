@@ -106,6 +106,7 @@ func TestTOK04PKCEVerification(t *testing.T) {
 	if decodeTokenBody(t, wrong)["access_token"] != nil {
 		t.Fatal("wrong verifier issued a token")
 	}
+	assertTokenOK(t, env.post(t, publicTokenForm(code, testVerifier)))
 
 	code = env.issue(t, "scope=openid", "nonce="+testNonce)
 	missing := publicTokenForm(code, testVerifier)
@@ -123,6 +124,7 @@ func TestTOK05CodeBoundToClientAndRedirectURI(t *testing.T) {
 	mismatchRedirect := publicTokenForm(code, testVerifier)
 	mismatchRedirect.Set("redirect_uri", "https://app.example.com/other")
 	assertTokenError(t, env.post(t, mismatchRedirect), http.StatusBadRequest, "invalid_grant")
+	assertTokenOK(t, env.post(t, publicTokenForm(code, testVerifier)))
 
 	code = env.issue(t, "scope=openid", "nonce="+testNonce)
 	mismatchClient := publicTokenForm(code, testVerifier)
@@ -359,6 +361,57 @@ func TestTokenErrorsOmitSecrets(t *testing.T) {
 			t.Fatalf("error body contained a secret value")
 		}
 	}
+}
+
+func TestFailedGrantLeavesCodeRedeemable(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	code := env.issue(t, "scope=openid", "nonce="+testNonce)
+	assertTokenError(t, env.post(t, publicTokenForm(code, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")), http.StatusBadRequest, "invalid_grant")
+	stored, err := env.store.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || !stored[0].ConsumedAt.IsZero() {
+		t.Fatal("failed PKCE consumed the code")
+	}
+	assertTokenOK(t, env.post(t, publicTokenForm(code, testVerifier)))
+}
+
+func TestRedirectURIOptionalWhenAuthorizeOmittedIt(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	rec := getAuthorize(t, env.handler, "response_type=code&client_id="+testClientID+"&code_challenge="+testChallenge+"&code_challenge_method=S256&scope=openid&nonce="+testNonce)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("issue status = %d", rec.Code)
+	}
+	code := parseLocation(t, rec).Query().Get("code")
+	form := publicTokenForm(code, testVerifier)
+	form.Del("redirect_uri")
+	assertTokenOK(t, env.post(t, form))
+}
+
+func TestTokenRateLimitRejectsExcessWithoutClientLookup(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	env.handler.limiter = newIPLimiter(1, time.Minute)
+	first := env.post(t, url.Values{"grant_type": {"password"}})
+	assertTokenError(t, first, http.StatusBadRequest, "unsupported_grant_type")
+	second := env.post(t, url.Values{"grant_type": {"password"}, "client_id": {"https://client.example.com/oauth.json"}})
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d body %s", second.Code, second.Body.String())
+	}
+	if second.Header().Get("Retry-After") == "" {
+		t.Fatal("missing Retry-After")
+	}
+	if second.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q", second.Header().Get("Cache-Control"))
+	}
+}
+
+func TestInternalTokenFailureIsServerError(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	env.handler.signer = nil
+	code := env.issue(t, "scope=openid", "nonce="+testNonce)
+	rec := env.post(t, publicTokenForm(code, testVerifier))
+	assertTokenError(t, rec, http.StatusInternalServerError, "server_error")
 }
 
 func TestPKCEVerifierLengthAndAlphabet(t *testing.T) {

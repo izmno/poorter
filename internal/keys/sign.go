@@ -92,6 +92,40 @@ func (s *Signer) Sign(ctx context.Context, input []byte) (signature []byte, kid,
 	return sig, active.Kid, active.Alg, nil
 }
 
+// SignKID signs input with the stored key identified by kid, even if that key
+// is no longer the active signing key. Token issuance uses this so an access
+// token and ID token stay on one key snapshot across a rotation.
+func (s *Signer) SignKID(ctx context.Context, kid string, input []byte) (signature []byte, alg string, err error) {
+	if s == nil || s.keys == nil || len(s.master) == 0 || kid == "" {
+		return nil, "", fmt.Errorf("signing key unavailable")
+	}
+	stored, err := s.keys.ListSigningKeys(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("signing key unavailable")
+	}
+	for _, key := range stored {
+		if key.Kid != kid {
+			continue
+		}
+		plain, err := decryptPrivateKey(s.master, key.Kid, key.PrivateKey)
+		if err != nil {
+			return nil, "", ErrDecrypt
+		}
+		parsed, err := x509.ParsePKCS8PrivateKey(plain)
+		Zero(plain)
+		if err != nil {
+			return nil, "", fmt.Errorf("signing key unavailable")
+		}
+		sig, err := signWithKey(parsed, key.Alg, input)
+		clearParsedPrivateKey(parsed)
+		if err != nil {
+			return nil, "", err
+		}
+		return sig, key.Alg, nil
+	}
+	return nil, "", fmt.Errorf("signing key unavailable")
+}
+
 func signWithKey(parsed any, alg string, input []byte) ([]byte, error) {
 	switch alg {
 	case AlgRS256:

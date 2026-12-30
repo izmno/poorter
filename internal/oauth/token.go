@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -46,6 +48,11 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
 		return
 	}
+	if ok, retry := h.limiter.allow(clientIP(r.RemoteAddr), h.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())))
+		writeTokenError(w, http.StatusTooManyRequests, "temporarily_unavailable", false)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTokenBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
@@ -75,7 +82,7 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 	code, hasCode := formValue(r.PostForm, "code")
 	redirectURI, hasRedirect := formValue(r.PostForm, "redirect_uri")
 	verifier, hasVerifier := formValue(r.PostForm, "code_verifier")
-	if !hasCode || code == "" || !hasRedirect || redirectURI == "" {
+	if !hasCode || code == "" {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
 	}
@@ -85,20 +92,38 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.codes == nil {
-		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
 	}
 	now := h.now()
-	rec, err := Consume(r.Context(), h.codes, code, now)
+	codeHash := HashCode(code)
+	rec, err := h.codes.GetAuthorizationCode(r.Context(), codeHash)
 	if err != nil {
-		if errors.Is(err, store.ErrAuthorizationCodeReplay) || errors.Is(err, store.ErrAuthorizationCodeRevoked) {
-			h.revokeIssuedTokens(r, rec.CodeHash, now)
+		if errors.Is(err, store.ErrAuthorizationCodeNotFound) {
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+			return
 		}
+		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+		return
+	}
+	if !rec.ConsumedAt.IsZero() || !rec.RevokedAt.IsZero() {
+		h.revokeIssuedTokens(r, rec.CodeHash, now)
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
-
-	if rec.ClientID != client.ID || rec.RedirectURI != redirectURI {
+	if !rec.ExpiresAt.After(now) {
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+		return
+	}
+	if rec.ClientID != client.ID {
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+		return
+	}
+	if rec.RedirectURIRequested && (!hasRedirect || redirectURI == "") {
+		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
+		return
+	}
+	if hasRedirect && redirectURI != "" && rec.RedirectURI != redirectURI {
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
@@ -107,22 +132,43 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accessToken, idToken, jti, expiresIn, err := h.issueTokens(r, rec, client.ID, now)
+	consumed, err := Consume(r.Context(), h.codes, code, now)
 	if err != nil {
-		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+		if errors.Is(err, store.ErrAuthorizationCodeReplay) || errors.Is(err, store.ErrAuthorizationCodeRevoked) {
+			h.revokeIssuedTokens(r, consumed.CodeHash, now)
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+			return
+		}
+		if errors.Is(err, store.ErrAuthorizationCodeNotFound) || errors.Is(err, store.ErrAuthorizationCodeExpired) {
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+			return
+		}
+		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+		return
+	}
+
+	accessToken, idToken, jti, expiresIn, err := h.issueTokens(r, consumed, client.ID, now)
+	if err != nil {
+		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
 	}
 	if h.tokens != nil {
 		if err := h.tokens.InsertAccessToken(r.Context(), store.AccessToken{
 			JTI:       jti,
-			CodeHash:  rec.CodeHash,
+			CodeHash:  consumed.CodeHash,
 			ExpiresAt: now.Add(h.accessTokenLifetime),
 		}); err != nil {
-			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+			writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 			return
 		}
-		if stored, getErr := h.codes.GetAuthorizationCode(r.Context(), rec.CodeHash); getErr == nil && !stored.RevokedAt.IsZero() {
-			_ = h.tokens.RevokeAccessTokensForCode(r.Context(), rec.CodeHash, now)
+		stored, getErr := h.codes.GetAuthorizationCode(r.Context(), consumed.CodeHash)
+		if getErr != nil {
+			h.log("token grant lookup after issue failed")
+			writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+			return
+		}
+		if !stored.RevokedAt.IsZero() {
+			h.revokeIssuedTokens(r, consumed.CodeHash, now)
 		}
 	}
 
@@ -130,7 +176,7 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		AccessToken: accessToken,
 		TokenType:   "Bearer",
 		ExpiresIn:   expiresIn,
-		Scope:       rec.Scope,
+		Scope:       consumed.Scope,
 	}
 	if idToken != "" {
 		body.IDToken = idToken
@@ -194,6 +240,10 @@ func (h *Handler) issueTokens(r *http.Request, rec store.AuthorizationCode, clie
 	}
 	expiresIn = int64(lifetime / time.Second)
 	exp := now.Add(lifetime)
+	snap, err := h.snapshotKey(r.Context())
+	if err != nil {
+		return "", "", "", 0, err
+	}
 	accessClaims := map[string]any{
 		"iss":       h.issuer,
 		"sub":       rec.Subject,
@@ -204,7 +254,7 @@ func (h *Handler) issueTokens(r *http.Request, rec store.AuthorizationCode, clie
 		"client_id": clientID,
 		"scope":     rec.Scope,
 	}
-	accessToken, alg, err := h.signJWT(r.Context(), accessTokenTyp, accessClaims)
+	accessToken, err = h.signJWT(r.Context(), snap, accessTokenTyp, accessClaims)
 	if err != nil {
 		return "", "", "", 0, err
 	}
@@ -223,9 +273,9 @@ func (h *Handler) issueTokens(r *http.Request, rec store.AuthorizationCode, clie
 		"iat":       now.Unix(),
 		"auth_time": authTime.Unix(),
 		"nonce":     rec.Nonce,
-		"at_hash":   accessTokenHash(alg, accessToken),
+		"at_hash":   accessTokenHash(snap.alg, accessToken),
 	}
-	idToken, _, err = h.signJWT(r.Context(), idTokenTyp, idClaims)
+	idToken, err = h.signJWT(r.Context(), snap, idTokenTyp, idClaims)
 	if err != nil {
 		return "", "", "", 0, err
 	}
@@ -236,7 +286,10 @@ func (h *Handler) revokeIssuedTokens(r *http.Request, codeHash string, now time.
 	if h.tokens == nil || codeHash == "" {
 		return
 	}
-	_ = h.tokens.RevokeAccessTokensForCode(r.Context(), codeHash, now)
+	ctx := context.WithoutCancel(r.Context())
+	if err := h.tokens.RevokeAccessTokensForCode(ctx, codeHash, now); err != nil {
+		h.log("token replay revocation failed")
+	}
 }
 
 func (h *Handler) randomJTI() (string, error) {

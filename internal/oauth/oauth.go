@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"html/template"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -26,6 +27,7 @@ const (
 	tokenPath                  = "/token"
 	codeLifetime               = 60 * time.Second
 	defaultAccessTokenLifetime = 10 * time.Minute
+	defaultTokenRateLimit      = 60
 	codeBytes                  = 32
 	maxNonceChars              = 512
 	maxResourceBytes           = 2048
@@ -76,6 +78,7 @@ type ClientResolver interface {
 type TokenSigner interface {
 	CurrentKey(ctx context.Context) (kid, alg string, err error)
 	Sign(ctx context.Context, input []byte) (signature []byte, kid, alg string, err error)
+	SignKID(ctx context.Context, kid string, input []byte) (signature []byte, alg string, err error)
 }
 
 // SignInResult is the authenticated subject after a successful sign-in.
@@ -106,8 +109,10 @@ type Options struct {
 	SignIn              SignInFunc
 	AllowResource       AllowResourceFunc
 	AccessTokenLifetime time.Duration
+	TokenRateLimit      int
 	Now                 func() time.Time
 	RandRead            func([]byte) (int, error)
+	Log                 func(msg string)
 }
 
 // Handler serves GET /authorize and POST /token.
@@ -121,8 +126,10 @@ type Handler struct {
 	signIn              SignInFunc
 	allowResource       AllowResourceFunc
 	accessTokenLifetime time.Duration
+	limiter             *ipLimiter
 	now                 func() time.Time
 	randRead            func([]byte) (int, error)
+	log                 func(msg string)
 	mux                 *http.ServeMux
 }
 
@@ -145,6 +152,14 @@ func New(opts Options) *Handler {
 	if audience == "" {
 		audience = issuer
 	}
+	rateLimit := opts.TokenRateLimit
+	if rateLimit <= 0 {
+		rateLimit = defaultTokenRateLimit
+	}
+	logf := opts.Log
+	if logf == nil {
+		logf = func(msg string) { log.Print(msg) }
+	}
 	h := &Handler{
 		issuer:              issuer,
 		audience:            audience,
@@ -155,8 +170,10 @@ func New(opts Options) *Handler {
 		signIn:              opts.SignIn,
 		allowResource:       opts.AllowResource,
 		accessTokenLifetime: lifetime,
+		limiter:             newIPLimiter(rateLimit, time.Minute),
 		now:                 now,
 		randRead:            randRead,
+		log:                 logf,
 		mux:                 http.NewServeMux(),
 	}
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
@@ -290,7 +307,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	if authTime.IsZero() {
 		authTime = h.now()
 	}
-	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject, authTime)
+	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject, authTime, redirectURI != "")
 	if err != nil {
 		writeErrorPage(w)
 		return
@@ -298,7 +315,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	h.redirectSuccess(w, safeRedirect, code, state, hasState)
 }
 
-func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string, authTime time.Time) (string, error) {
+func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string, authTime time.Time, redirectRequested bool) (string, error) {
 	if h.codes == nil {
 		return "", errStoreUnavailable
 	}
@@ -309,17 +326,18 @@ func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResul
 			return "", err
 		}
 		rec := store.AuthorizationCode{
-			CodeHash:      HashCode(code),
-			ClientID:      resolved.Client.ID,
-			RedirectURI:   resolved.RedirectURI,
-			CodeChallenge: challenge,
-			Resource:      encodeResources(resources),
-			Scope:         scope,
-			Nonce:         nonce,
-			Subject:       subject,
-			IssuedAt:      now,
-			ExpiresAt:     now.Add(codeLifetime),
-			AuthTime:      authTime,
+			CodeHash:             HashCode(code),
+			ClientID:             resolved.Client.ID,
+			RedirectURI:          resolved.RedirectURI,
+			CodeChallenge:        challenge,
+			Resource:             encodeResources(resources),
+			Scope:                scope,
+			Nonce:                nonce,
+			Subject:              subject,
+			IssuedAt:             now,
+			ExpiresAt:            now.Add(codeLifetime),
+			AuthTime:             authTime,
+			RedirectURIRequested: redirectRequested,
 		}
 		if err := h.codes.InsertAuthorizationCode(ctx, rec); err != nil {
 			if uniqueConflict(err) {

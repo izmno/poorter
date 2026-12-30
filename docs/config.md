@@ -2,6 +2,21 @@
 
 Poorter reads one YAML config file. Secrets are never written in that file. Each secret is the name of an environment variable.
 
+## Tokens
+
+```yaml
+issuer: https://auth.example.com
+audience: https://api.example.com
+access_token_lifetime: 10m
+token_rate_limit: 60
+```
+
+`audience` is the default access-token audience until resource indicators set `aud`. When it is omitted, the audience is the issuer.
+
+`access_token_lifetime` is a Go duration. The default is `10m`. Values shorter than `1m` or longer than `1h` are refused.
+
+`token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. Excess requests receive 429 and `Retry-After` and do not resolve the client.
+
 ## Client ID Metadata Documents
 
 ```yaml

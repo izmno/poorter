@@ -142,6 +142,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Tokens:              db,
 		Signer:              keys.NewSigner(db, masterKey),
 		AccessTokenLifetime: cfg.AccessTokenLifetime,
+		TokenRateLimit:      cfg.TokenRateLimit,
 	})
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:          oidc.Authorization,

@@ -11,19 +11,20 @@ import (
 // AuthorizationCode is a stored authorization-code record. CodeHash is a
 // one-way hash; the plaintext code is never stored.
 type AuthorizationCode struct {
-	CodeHash      string
-	ClientID      string
-	RedirectURI   string
-	CodeChallenge string
-	Resource      string
-	Scope         string
-	Nonce         string
-	Subject       string
-	IssuedAt      time.Time
-	ExpiresAt     time.Time
-	AuthTime      time.Time
-	ConsumedAt    time.Time
-	RevokedAt     time.Time
+	CodeHash             string
+	ClientID             string
+	RedirectURI          string
+	CodeChallenge        string
+	Resource             string
+	Scope                string
+	Nonce                string
+	Subject              string
+	IssuedAt             time.Time
+	ExpiresAt            time.Time
+	AuthTime             time.Time
+	ConsumedAt           time.Time
+	RevokedAt            time.Time
+	RedirectURIRequested bool
 }
 
 // ErrAuthorizationCodeNotFound is returned when no matching code hash exists.
@@ -38,7 +39,7 @@ var ErrAuthorizationCodeExpired = errors.New("authorization code expired")
 // ErrAuthorizationCodeRevoked is returned when a revoked code is presented.
 var ErrAuthorizationCodeRevoked = errors.New("authorization code revoked")
 
-const authorizationCodeColumns = `code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, auth_time, consumed_at, revoked_at`
+const authorizationCodeColumns = `code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, auth_time, consumed_at, revoked_at, redirect_uri_requested`
 
 // InsertAuthorizationCode stores a hashed authorization code.
 func (s *SQLStore) InsertAuthorizationCode(ctx context.Context, rec AuthorizationCode) error {
@@ -49,11 +50,15 @@ func (s *SQLStore) InsertAuthorizationCode(ctx context.Context, rec Authorizatio
 	if !rec.AuthTime.IsZero() {
 		authTime = formatAuthorizationCodeTime(rec.AuthTime)
 	}
+	requested := 0
+	if rec.RedirectURIRequested {
+		requested = 1
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO poorter_authorization_codes (
-		code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, auth_time, consumed_at, revoked_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+		code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, auth_time, consumed_at, revoked_at, redirect_uri_requested
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
 		rec.CodeHash, rec.ClientID, rec.RedirectURI, rec.CodeChallenge, rec.Resource, rec.Scope, rec.Nonce, rec.Subject,
-		formatAuthorizationCodeTime(rec.IssuedAt), formatAuthorizationCodeTime(rec.ExpiresAt), authTime)
+		formatAuthorizationCodeTime(rec.IssuedAt), formatAuthorizationCodeTime(rec.ExpiresAt), authTime, requested)
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot store authorization code: %w", err), s.dsn)
 	}
@@ -204,10 +209,12 @@ func scanAuthorizationCode(row authorizationCodeScanner) (AuthorizationCode, err
 		issued, expires   string
 		authTime          sql.NullString
 		consumed, revoked sql.NullString
+		requested         int
 	)
-	if err := row.Scan(&rec.CodeHash, &rec.ClientID, &rec.RedirectURI, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.Nonce, &rec.Subject, &issued, &expires, &authTime, &consumed, &revoked); err != nil {
+	if err := row.Scan(&rec.CodeHash, &rec.ClientID, &rec.RedirectURI, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.Nonce, &rec.Subject, &issued, &expires, &authTime, &consumed, &revoked, &requested); err != nil {
 		return AuthorizationCode{}, err
 	}
+	rec.RedirectURIRequested = requested != 0
 	var err error
 	rec.IssuedAt, err = parseStoredTime(issued)
 	if err != nil {

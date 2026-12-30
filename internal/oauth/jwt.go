@@ -17,31 +17,43 @@ type jwtHeader struct {
 	Typ string `json:"typ"`
 }
 
-func (h *Handler) signJWT(ctx context.Context, typ string, claims map[string]any) (string, string, error) {
+type signingSnapshot struct {
+	kid string
+	alg string
+}
+
+func (h *Handler) snapshotKey(ctx context.Context) (signingSnapshot, error) {
 	if h.signer == nil {
-		return "", "", fmt.Errorf("signing key unavailable")
+		return signingSnapshot{}, fmt.Errorf("signing key unavailable")
 	}
 	kid, alg, err := h.signer.CurrentKey(ctx)
 	if err != nil {
-		return "", "", err
+		return signingSnapshot{}, err
 	}
-	header, err := json.Marshal(jwtHeader{Alg: alg, Kid: kid, Typ: typ})
+	return signingSnapshot{kid: kid, alg: alg}, nil
+}
+
+func (h *Handler) signJWT(ctx context.Context, snap signingSnapshot, typ string, claims map[string]any) (string, error) {
+	if h.signer == nil || snap.kid == "" || snap.alg == "" {
+		return "", fmt.Errorf("signing key unavailable")
+	}
+	header, err := json.Marshal(jwtHeader{Alg: snap.alg, Kid: snap.kid, Typ: typ})
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	signingInput := encodeJWTPart(header) + "." + encodeJWTPart(payload)
-	sig, signedKID, signedAlg, err := h.signer.Sign(ctx, []byte(signingInput))
+	sig, alg, err := h.signer.SignKID(ctx, snap.kid, []byte(signingInput))
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
-	if signedKID != kid || signedAlg != alg {
-		return "", "", fmt.Errorf("signing key unavailable")
+	if alg != snap.alg {
+		return "", fmt.Errorf("signing key unavailable")
 	}
-	return signingInput + "." + encodeJWTPart(sig), alg, nil
+	return signingInput + "." + encodeJWTPart(sig), nil
 }
 
 func encodeJWTPart(raw []byte) string {
