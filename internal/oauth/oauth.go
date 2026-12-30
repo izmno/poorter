@@ -1,5 +1,5 @@
-// Package oauth serves the authorization endpoint, issues single-use PKCE
-// authorization codes, and records those codes as hashes.
+// Package oauth serves the authorization and token endpoints, issues
+// single-use PKCE authorization codes, and records those codes as hashes.
 package oauth
 
 import (
@@ -22,11 +22,13 @@ import (
 )
 
 const (
-	authorizePath    = "/authorize"
-	codeLifetime     = 60 * time.Second
-	codeBytes        = 32
-	maxNonceChars    = 512
-	maxResourceBytes = 2048
+	authorizePath              = "/authorize"
+	tokenPath                  = "/token"
+	codeLifetime               = 60 * time.Second
+	defaultAccessTokenLifetime = 10 * time.Minute
+	codeBytes                  = 32
+	maxNonceChars              = 512
+	maxResourceBytes           = 2048
 
 	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
@@ -54,16 +56,32 @@ var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE htm
 type CodeStore interface {
 	InsertAuthorizationCode(ctx context.Context, rec store.AuthorizationCode) error
 	ConsumeAuthorizationCode(ctx context.Context, codeHash string, now time.Time) (store.AuthorizationCode, error)
+	GetAuthorizationCode(ctx context.Context, codeHash string) (store.AuthorizationCode, error)
+}
+
+// TokenStore records issued access tokens and revokes them after a code replay.
+type TokenStore interface {
+	InsertAccessToken(ctx context.Context, rec store.AccessToken) error
+	RevokeAccessTokensForCode(ctx context.Context, codeHash string, now time.Time) error
+	AccessTokenRevoked(ctx context.Context, jti string) (bool, error)
 }
 
 // ClientResolver resolves a client and validates the redirect URI.
 type ClientResolver interface {
 	Authorize(ctx context.Context, clientID, redirectURI string) clients.AuthorizeResult
+	Resolve(ctx context.Context, clientID string) (clients.Client, error)
+}
+
+// TokenSigner signs compact JWTs with the active signing key.
+type TokenSigner interface {
+	CurrentKey(ctx context.Context) (kid, alg string, err error)
+	Sign(ctx context.Context, input []byte) (signature []byte, kid, alg string, err error)
 }
 
 // SignInResult is the authenticated subject after a successful sign-in.
 type SignInResult struct {
-	Subject string
+	Subject  string
+	AuthTime time.Time
 }
 
 // SignInFunc completes the upstream sign-in step. A nil function means
@@ -77,27 +95,35 @@ type SignInFunc func(ctx context.Context, r *http.Request) (SignInResult, error)
 // allowed. A nil function means syntactic checks only.
 type AllowResourceFunc func(resource string) bool
 
-// Options configures the authorization handler.
+// Options configures the authorization and token handler.
 type Options struct {
-	Issuer        string
-	Clients       ClientResolver
-	Codes         CodeStore
-	SignIn        SignInFunc
-	AllowResource AllowResourceFunc
-	Now           func() time.Time
-	RandRead      func([]byte) (int, error)
+	Issuer              string
+	Audience            string
+	Clients             ClientResolver
+	Codes               CodeStore
+	Tokens              TokenStore
+	Signer              TokenSigner
+	SignIn              SignInFunc
+	AllowResource       AllowResourceFunc
+	AccessTokenLifetime time.Duration
+	Now                 func() time.Time
+	RandRead            func([]byte) (int, error)
 }
 
-// Handler serves GET /authorize.
+// Handler serves GET /authorize and POST /token.
 type Handler struct {
-	issuer        string
-	clients       ClientResolver
-	codes         CodeStore
-	signIn        SignInFunc
-	allowResource AllowResourceFunc
-	now           func() time.Time
-	randRead      func([]byte) (int, error)
-	mux           *http.ServeMux
+	issuer              string
+	audience            string
+	clients             ClientResolver
+	codes               CodeStore
+	tokens              TokenStore
+	signer              TokenSigner
+	signIn              SignInFunc
+	allowResource       AllowResourceFunc
+	accessTokenLifetime time.Duration
+	now                 func() time.Time
+	randRead            func([]byte) (int, error)
+	mux                 *http.ServeMux
 }
 
 // New returns an authorization handler for the configured issuer.
@@ -110,29 +136,50 @@ func New(opts Options) *Handler {
 	if randRead == nil {
 		randRead = rand.Read
 	}
+	lifetime := opts.AccessTokenLifetime
+	if lifetime <= 0 {
+		lifetime = defaultAccessTokenLifetime
+	}
+	issuer := strings.TrimRight(strings.TrimSpace(opts.Issuer), "/")
+	audience := strings.TrimSpace(opts.Audience)
+	if audience == "" {
+		audience = issuer
+	}
 	h := &Handler{
-		issuer:        strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
-		clients:       opts.Clients,
-		codes:         opts.Codes,
-		signIn:        opts.SignIn,
-		allowResource: opts.AllowResource,
-		now:           now,
-		randRead:      randRead,
-		mux:           http.NewServeMux(),
+		issuer:              issuer,
+		audience:            audience,
+		clients:             opts.Clients,
+		codes:               opts.Codes,
+		tokens:              opts.Tokens,
+		signer:              opts.Signer,
+		signIn:              opts.SignIn,
+		allowResource:       opts.AllowResource,
+		accessTokenLifetime: lifetime,
+		now:                 now,
+		randRead:            randRead,
+		mux:                 http.NewServeMux(),
 	}
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
+	h.mux.HandleFunc(tokenPath, h.serveToken)
 	if prefix := issuerPath(h.issuer); prefix != "" {
 		h.mux.HandleFunc(prefix+authorizePath, h.serveAuthorize)
+		h.mux.HandleFunc(prefix+tokenPath, h.serveToken)
 	}
 	return h
 }
 
-// ServeHTTP writes an authorization response or an error page.
+// ServeHTTP writes an authorization response, a token response, or an error.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isAuthorizePath(r.URL.Path) && r.Method != http.MethodGet {
 		setAuthorizeHeaders(w)
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.isTokenPath(r.URL.Path) && r.Method != http.MethodPost {
+		setTokenHeaders(w)
+		w.Header().Set("Allow", http.MethodPost)
+		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
 		return
 	}
 	h.mux.ServeHTTP(w, r)
@@ -144,6 +191,14 @@ func (h *Handler) isAuthorizePath(path string) bool {
 	}
 	prefix := issuerPath(h.issuer)
 	return prefix != "" && path == prefix+authorizePath
+}
+
+func (h *Handler) isTokenPath(path string) bool {
+	if path == tokenPath {
+		return true
+	}
+	prefix := issuerPath(h.issuer)
+	return prefix != "" && path == prefix+tokenPath
 }
 
 func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -231,7 +286,11 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject)
+	authTime := result.AuthTime
+	if authTime.IsZero() {
+		authTime = h.now()
+	}
+	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject, authTime)
 	if err != nil {
 		writeErrorPage(w)
 		return
@@ -239,7 +298,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	h.redirectSuccess(w, safeRedirect, code, state, hasState)
 }
 
-func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string) (string, error) {
+func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string, authTime time.Time) (string, error) {
 	if h.codes == nil {
 		return "", errStoreUnavailable
 	}
@@ -260,6 +319,7 @@ func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResul
 			Subject:       subject,
 			IssuedAt:      now,
 			ExpiresAt:     now.Add(codeLifetime),
+			AuthTime:      authTime,
 		}
 		if err := h.codes.InsertAuthorizationCode(ctx, rec); err != nil {
 			if uniqueConflict(err) {

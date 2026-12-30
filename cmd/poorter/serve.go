@@ -79,7 +79,7 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	}
 	protocol, err := protocolHandler(cfg, db)
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, "serve: cannot register authorization endpoint")
+		_, _ = fmt.Fprintln(stderr, "serve: cannot register protocol endpoint")
 		return 1
 	}
 	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, newMetrics())
@@ -129,16 +129,34 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Keys:        db,
 		CORSOrigins: cfg.CORS.AllowedOrigins,
 	})
+	masterKey, err := keys.ParseMasterKey(cfg.Keys.MasterKey)
+	if err != nil {
+		return nil, err
+	}
+	defer keys.Zero(masterKey)
 	oauthHandler := oauth.New(oauth.Options{
-		Issuer:  cfg.Issuer,
-		Clients: cfg.Resolver,
-		Codes:   db,
+		Issuer:              cfg.Issuer,
+		Audience:            cfg.Audience,
+		Clients:             cfg.Resolver,
+		Codes:               db,
+		Tokens:              db,
+		Signer:              keys.NewSigner(db, masterKey),
+		AccessTokenLifetime: cfg.AccessTokenLifetime,
 	})
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:          oidc.Authorization,
 		Path:          "/authorize",
 		Handler:       oauthHandler,
 		ResponseTypes: []string{"code"},
+	}); err != nil {
+		return nil, err
+	}
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:        oidc.Token,
+		Path:        "/token",
+		Handler:     oauthHandler,
+		GrantTypes:  []string{"authorization_code"},
+		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
 	}); err != nil {
 		return nil, err
 	}

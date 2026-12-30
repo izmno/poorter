@@ -21,6 +21,7 @@ type AuthorizationCode struct {
 	Subject       string
 	IssuedAt      time.Time
 	ExpiresAt     time.Time
+	AuthTime      time.Time
 	ConsumedAt    time.Time
 	RevokedAt     time.Time
 }
@@ -37,16 +38,22 @@ var ErrAuthorizationCodeExpired = errors.New("authorization code expired")
 // ErrAuthorizationCodeRevoked is returned when a revoked code is presented.
 var ErrAuthorizationCodeRevoked = errors.New("authorization code revoked")
 
+const authorizationCodeColumns = `code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, auth_time, consumed_at, revoked_at`
+
 // InsertAuthorizationCode stores a hashed authorization code.
 func (s *SQLStore) InsertAuthorizationCode(ctx context.Context, rec AuthorizationCode) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var authTime any
+	if !rec.AuthTime.IsZero() {
+		authTime = formatAuthorizationCodeTime(rec.AuthTime)
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO poorter_authorization_codes (
-		code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, consumed_at, revoked_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+		code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, auth_time, consumed_at, revoked_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
 		rec.CodeHash, rec.ClientID, rec.RedirectURI, rec.CodeChallenge, rec.Resource, rec.Scope, rec.Nonce, rec.Subject,
-		formatAuthorizationCodeTime(rec.IssuedAt), formatAuthorizationCodeTime(rec.ExpiresAt))
+		formatAuthorizationCodeTime(rec.IssuedAt), formatAuthorizationCodeTime(rec.ExpiresAt), authTime)
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot store authorization code: %w", err), s.dsn)
 	}
@@ -99,12 +106,27 @@ func (s *SQLStore) ConsumeAuthorizationCode(ctx context.Context, codeHash string
 	return rec, ErrAuthorizationCodeNotFound
 }
 
+// GetAuthorizationCode returns the stored record for a code hash.
+func (s *SQLStore) GetAuthorizationCode(ctx context.Context, codeHash string) (AuthorizationCode, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rec, found, err := s.lookupAuthorizationCode(ctx, codeHash)
+	if err != nil {
+		return AuthorizationCode{}, err
+	}
+	if !found {
+		return AuthorizationCode{}, ErrAuthorizationCodeNotFound
+	}
+	return rec, nil
+}
+
 // ListAuthorizationCodes returns stored authorization-code records.
 func (s *SQLStore) ListAuthorizationCodes(ctx context.Context) ([]AuthorizationCode, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, consumed_at, revoked_at FROM poorter_authorization_codes`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+authorizationCodeColumns+` FROM poorter_authorization_codes`)
 	if err != nil {
 		return nil, sanitizeError(err, s.dsn)
 	}
@@ -138,6 +160,9 @@ func (s *SQLStore) AuthorizationCodeColumnValues(ctx context.Context) ([]string,
 			rec.Scope, rec.Nonce, rec.Subject,
 			formatAuthorizationCodeTime(rec.IssuedAt), formatAuthorizationCodeTime(rec.ExpiresAt),
 		)
+		if !rec.AuthTime.IsZero() {
+			values = append(values, formatAuthorizationCodeTime(rec.AuthTime))
+		}
 		if !rec.ConsumedAt.IsZero() {
 			values = append(values, formatAuthorizationCodeTime(rec.ConsumedAt))
 		}
@@ -149,7 +174,7 @@ func (s *SQLStore) AuthorizationCodeColumnValues(ctx context.Context) ([]string,
 }
 
 func (s *SQLStore) lookupAuthorizationCode(ctx context.Context, codeHash string) (AuthorizationCode, bool, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT code_hash, client_id, redirect_uri, code_challenge, resource, scope, nonce, subject, issued_at, expires_at, consumed_at, revoked_at FROM poorter_authorization_codes WHERE code_hash = ?`, codeHash)
+	row := s.db.QueryRowContext(ctx, `SELECT `+authorizationCodeColumns+` FROM poorter_authorization_codes WHERE code_hash = ?`, codeHash)
 	rec, err := scanAuthorizationCode(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AuthorizationCode{}, false, nil
@@ -177,9 +202,10 @@ func scanAuthorizationCode(row authorizationCodeScanner) (AuthorizationCode, err
 	var (
 		rec               AuthorizationCode
 		issued, expires   string
+		authTime          sql.NullString
 		consumed, revoked sql.NullString
 	)
-	if err := row.Scan(&rec.CodeHash, &rec.ClientID, &rec.RedirectURI, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.Nonce, &rec.Subject, &issued, &expires, &consumed, &revoked); err != nil {
+	if err := row.Scan(&rec.CodeHash, &rec.ClientID, &rec.RedirectURI, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.Nonce, &rec.Subject, &issued, &expires, &authTime, &consumed, &revoked); err != nil {
 		return AuthorizationCode{}, err
 	}
 	var err error
@@ -190,6 +216,12 @@ func scanAuthorizationCode(row authorizationCodeScanner) (AuthorizationCode, err
 	rec.ExpiresAt, err = parseStoredTime(expires)
 	if err != nil {
 		return AuthorizationCode{}, err
+	}
+	if authTime.Valid && authTime.String != "" {
+		rec.AuthTime, err = parseStoredTime(authTime.String)
+		if err != nil {
+			return AuthorizationCode{}, err
+		}
 	}
 	if consumed.Valid && consumed.String != "" {
 		rec.ConsumedAt, err = parseStoredTime(consumed.String)
