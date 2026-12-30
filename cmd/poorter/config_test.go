@@ -43,6 +43,24 @@ func TestLoadConfigRejectsLiteralSecret(t *testing.T) {
 	}
 }
 
+func TestLoadConfigRejectsAlphanumericLiteralSecret(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poorter.yaml")
+	content := "issuer: https://auth.example.com\nkeys:\n  master_key_env: SuperSecretValue\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadConfig(path, func(string) (string, bool) { return "", false })
+	if err == nil {
+		t.Fatal("alphanumeric literal secret was accepted")
+	}
+	if strings.Contains(err.Error(), "SuperSecretValue") {
+		t.Fatal("error contained the configured secret-reference value")
+	}
+	if !strings.Contains(err.Error(), "master_key_env") {
+		t.Fatalf("error = %v, want config key", err)
+	}
+}
+
 func TestLoadConfigEmptyFileHasNoKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "empty.yaml")
 	if err := os.WriteFile(path, []byte(""), 0o644); err != nil {

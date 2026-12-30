@@ -3,12 +3,16 @@ package main
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+const maxConfigBytes = 1 << 20 // 1 MiB
 
 var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -21,6 +25,7 @@ const (
 	kindMapList
 	kindSecret
 	kindEnum
+	kindHTTPSURL
 )
 
 type fieldSpec struct {
@@ -85,9 +90,9 @@ func configErrorf(file, format string, args ...any) *configError {
 }
 
 var clientFields = map[string]fieldSpec{
-	"id":            {kind: kindString},
-	"redirect_uris": {kind: kindStringList},
-	"secret_env":    {kind: kindSecret},
+	"client_id":         {kind: kindString},
+	"redirect_uris":     {kind: kindStringList},
+	"client_secret_env": {kind: kindSecret},
 }
 
 var connectorFields = map[string]fieldSpec{
@@ -104,16 +109,16 @@ var storeFields = map[string]fieldSpec{
 }
 
 var keysFields = map[string]fieldSpec{
-	"master_key_env": {kind: kindSecret},
+	"master_key_env": {kind: kindSecret, required: true},
 }
 
 var rootFields = map[string]fieldSpec{
-	"issuer":     {kind: kindString, required: true},
+	"issuer":     {kind: kindHTTPSURL, required: true},
 	"listen":     {kind: kindString},
 	"clients":    {kind: kindMapList, fields: clientFields},
 	"connectors": {kind: kindMapList, fields: connectorFields},
 	"store":      {kind: kindMap, fields: storeFields},
-	"keys":       {kind: kindMap, fields: keysFields},
+	"keys":       {kind: kindMap, required: true, fields: keysFields},
 }
 
 type envLookup func(string) (string, bool)
@@ -124,14 +129,42 @@ func LoadConfig(path string, lookup envLookup) (*Config, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseConfig(path, data, lookup)
+}
+
+func readConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, configErrorf(path, "no such file")
 		}
 		return nil, configErrorf(path, "cannot read file")
 	}
-	return parseConfig(path, data, lookup)
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, configErrorf(path, "cannot read file")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, configErrorf(path, "not a regular file")
+	}
+	if info.Size() > maxConfigBytes {
+		return nil, configErrorf(path, "file exceeds size limit")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if err != nil {
+		return nil, configErrorf(path, "cannot read file")
+	}
+	if len(data) > maxConfigBytes {
+		return nil, configErrorf(path, "file exceeds size limit")
+	}
+	return data, nil
 }
 
 func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
@@ -227,7 +260,13 @@ func validateMapping(file, prefix string, node *yaml.Node, schema map[string]fie
 		}
 		out[key] = value
 	}
-	for name, spec := range schema {
+	names := make([]string, 0, len(schema))
+	for name := range schema {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		spec := schema[name]
 		if !spec.required {
 			continue
 		}
@@ -254,13 +293,22 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 			return nil, err
 		}
 		return s, nil
+	case kindHTTPSURL:
+		s, err := scalarString(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateHTTPSURL(file, path, s); err != nil {
+			return nil, err
+		}
+		return s, nil
 	case kindSecret:
 		s, err := scalarString(file, path, node)
 		if err != nil {
 			return nil, err
 		}
 		if !envNamePattern.MatchString(s) {
-			return nil, configErrorf(file, "key %q must name an environment variable", path)
+			return nil, configErrorf(file, "key %q is not a valid environment variable reference", path)
 		}
 		return s, nil
 	case kindEnum:
@@ -358,13 +406,13 @@ func buildConfig(values map[string]any) *Config {
 	if items, ok := values["clients"].([]map[string]any); ok {
 		for _, item := range items {
 			c := Client{}
-			if v, ok := item["id"].(string); ok {
+			if v, ok := item["client_id"].(string); ok {
 				c.ID = v
 			}
 			if v, ok := item["redirect_uris"].([]string); ok {
 				c.RedirectURIs = v
 			}
-			if v, ok := item["secret_env"].(string); ok {
+			if v, ok := item["client_secret_env"].(string); ok {
 				c.SecretEnv = v
 			}
 			cfg.Clients = append(cfg.Clients, c)
@@ -412,7 +460,7 @@ func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
 		if cfg.Clients[i].SecretEnv == "" {
 			continue
 		}
-		secret, err := readSecret(file, fmt.Sprintf("clients[%d].secret_env", i), cfg.Clients[i].SecretEnv, lookup)
+		secret, err := readSecret(file, fmt.Sprintf("clients[%d].client_secret_env", i), cfg.Clients[i].SecretEnv, lookup)
 		if err != nil {
 			return err
 		}
@@ -435,20 +483,29 @@ func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
 		}
 		cfg.Store.DSN = secret
 	}
-	if cfg.Keys.MasterKeyEnv != "" {
-		secret, err := readSecret(file, "keys.master_key_env", cfg.Keys.MasterKeyEnv, lookup)
-		if err != nil {
-			return err
-		}
-		cfg.Keys.MasterKey = secret
+	if cfg.Keys.MasterKeyEnv == "" {
+		return configErrorf(file, "missing required key %q", "keys.master_key_env")
 	}
+	secret, err := readSecret(file, "keys.master_key_env", cfg.Keys.MasterKeyEnv, lookup)
+	if err != nil {
+		return err
+	}
+	cfg.Keys.MasterKey = secret
 	return nil
 }
 
 func readSecret(file, key, envName string, lookup envLookup) (string, error) {
 	value, ok := lookup(envName)
 	if !ok || value == "" {
-		return "", configErrorf(file, "key %q names unset or empty environment variable %q", key, envName)
+		return "", configErrorf(file, "key %q names an unset or empty environment variable", key)
 	}
 	return value, nil
+}
+
+func validateHTTPSURL(file, path, value string) error {
+	u, err := url.Parse(value)
+	if err != nil || !u.IsAbs() || u.Scheme != "https" || u.Host == "" {
+		return configErrorf(file, "invalid value for key %q", path)
+	}
+	return nil
 }

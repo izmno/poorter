@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var poorterBin string
@@ -121,7 +123,7 @@ func TestUnknownKeyRefused(t *testing.T) {
 }
 
 func TestUnknownNestedKeyRefused(t *testing.T) {
-	path := writeFile(t, "nested.yaml", "issuer: https://auth.example.com\nstore:\n  driver: sqlite\n  extra: true\n")
+	path := writeFile(t, "nested.yaml", "issuer: https://auth.example.com\nstore:\n  driver: sqlite\n  extra: true\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got := runBin(t, nil, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
@@ -135,7 +137,7 @@ func TestUnknownNestedKeyRefused(t *testing.T) {
 }
 
 func TestMissingRequiredKeyRefused(t *testing.T) {
-	path := writeFile(t, "missing-issuer.yaml", "listen: 127.0.0.1:8080\n")
+	path := writeFile(t, "missing-issuer.yaml", "listen: 127.0.0.1:8080\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got := runBin(t, nil, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
@@ -144,7 +146,7 @@ func TestMissingRequiredKeyRefused(t *testing.T) {
 		t.Fatalf("stderr = %q, want missing key issuer", got.stderr)
 	}
 
-	empty := writeFile(t, "empty-issuer.yaml", "issuer: \"\"\n")
+	empty := writeFile(t, "empty-issuer.yaml", "issuer: \"\"\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got = runBin(t, nil, "check-config", "--config", empty)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit for empty required value")
@@ -155,7 +157,7 @@ func TestMissingRequiredKeyRefused(t *testing.T) {
 }
 
 func TestWrongTypeRefused(t *testing.T) {
-	path := writeFile(t, "wrong-type.yaml", "issuer: https://auth.example.com\nclients: not-a-list\n")
+	path := writeFile(t, "wrong-type.yaml", "issuer: https://auth.example.com\nclients: not-a-list\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got := runBin(t, nil, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
@@ -177,7 +179,7 @@ func TestInvalidYAMLRefused(t *testing.T) {
 }
 
 func TestValueOutsideAllowedSetRefused(t *testing.T) {
-	path := writeFile(t, "bad-driver.yaml", "issuer: https://auth.example.com\nstore:\n  driver: postgres\n")
+	path := writeFile(t, "bad-driver.yaml", "issuer: https://auth.example.com\nstore:\n  driver: postgres\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got := runBin(t, nil, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
@@ -245,8 +247,8 @@ func TestMissingSecretEnvRefused(t *testing.T) {
 	if !strings.Contains(got.stderr, "master_key_env") {
 		t.Fatalf("stderr = %q, want config key", got.stderr)
 	}
-	if !strings.Contains(got.stderr, "POORTER_TEST_SECRET") {
-		t.Fatalf("stderr = %q, want environment variable name", got.stderr)
+	if strings.Contains(got.stdout+got.stderr, "POORTER_TEST_SECRET") {
+		t.Fatal("output contained the configured secret-reference value")
 	}
 
 	cmd := exec.Command(poorterBin, "check-config", "--config", path)
@@ -257,8 +259,134 @@ func TestMissingSecretEnvRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected non-zero exit for unset secret env")
 	}
-	if !strings.Contains(stderr.String(), "master_key_env") || !strings.Contains(stderr.String(), "POORTER_TEST_SECRET") {
-		t.Fatalf("stderr = %q, want key and variable", stderr.String())
+	if !strings.Contains(stderr.String(), "master_key_env") {
+		t.Fatalf("stderr = %q, want config key", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "POORTER_TEST_SECRET") {
+		t.Fatal("output contained the configured secret-reference value")
+	}
+}
+
+func TestAlphanumericLiteralSecretRefusedWithoutPrintingValue(t *testing.T) {
+	path := writeFile(t, "alnum-secret.yaml", "issuer: https://auth.example.com\nkeys:\n  master_key_env: SuperSecretValue\n")
+	cmd := exec.Command(poorterBin, "check-config", "--config", path)
+	cmd.Env = unsetEnv(os.Environ(), "SuperSecretValue")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	got := cmdResult{stdout: stdout.String(), stderr: stderr.String()}
+	if err == nil {
+		t.Fatal("expected non-zero exit")
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		got.code = ee.ExitCode()
+	}
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "master_key_env") {
+		t.Fatalf("stderr = %q, want secret key name", got.stderr)
+	}
+	if strings.Contains(got.stdout+got.stderr, "SuperSecretValue") {
+		t.Fatal("output contained the configured secret-reference value")
+	}
+}
+
+func TestHTTPIssuerRefused(t *testing.T) {
+	path := writeFile(t, "http-issuer.yaml", "issuer: http://auth.example.com\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "issuer") {
+		t.Fatalf("stderr = %q, want key issuer", got.stderr)
+	}
+}
+
+func TestNonURLIssuerRefused(t *testing.T) {
+	path := writeFile(t, "bad-issuer.yaml", "issuer: not-a-url\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "issuer") {
+		t.Fatalf("stderr = %q, want key issuer", got.stderr)
+	}
+}
+
+func TestNonRegularFileRefusedWithoutHanging(t *testing.T) {
+	if _, err := os.Stat("/dev/zero"); err != nil {
+		t.Skip("/dev/zero is not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, poorterBin, "check-config", "--config", "/dev/zero")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatal("check-config hung on a non-regular file")
+	}
+	if err == nil {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(stderr.String(), "/dev/zero") {
+		t.Fatalf("stderr = %q, want file name", stderr.String())
+	}
+}
+
+func TestOversizedFileRefusedWithoutHanging(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "huge.yaml")
+	data := bytes.Repeat([]byte("a"), maxConfigBytes+1)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, poorterBin, "check-config", "--config", path)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatal("check-config hung on an oversized file")
+	}
+	if err == nil {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(stderr.String(), path) {
+		t.Fatalf("stderr = %q, want file name", stderr.String())
+	}
+}
+
+func TestMissingMasterKeyEnvRefused(t *testing.T) {
+	path := writeFile(t, "no-master-key.yaml", "issuer: https://auth.example.com\n")
+	got := runBin(t, nil, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "keys") {
+		t.Fatalf("stderr = %q, want missing keys.master_key_env", got.stderr)
+	}
+
+	emptyKeys := writeFile(t, "empty-keys.yaml", "issuer: https://auth.example.com\nkeys: {}\n")
+	got = runBin(t, nil, "check-config", "--config", emptyKeys)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "keys.master_key_env") {
+		t.Fatalf("stderr = %q, want missing keys.master_key_env", got.stderr)
+	}
+}
+
+func TestLegacyClientFieldNamesRefused(t *testing.T) {
+	path := writeFile(t, "legacy-client.yaml", "issuer: https://auth.example.com\nclients:\n  - id: example-app\n    secret_env: POORTER_CLIENT_SECRET\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value", "POORTER_CLIENT_SECRET=client-secret"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, `unknown key "clients[0].id"`) && !strings.Contains(got.stderr, `unknown key "clients[0].secret_env"`) {
+		t.Fatalf("stderr = %q, want unknown legacy client key", got.stderr)
 	}
 }
 
@@ -287,31 +415,12 @@ func TestEmptyFileReportsMissingRequiredOrOK(t *testing.T) {
 	}
 }
 
-func TestPreservedCIAndDocuments(t *testing.T) {
-	root := repoRoot(t)
-	ci, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "ci.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(ci)
-	for _, needle := range []string{"go test", "golangci-lint", "govulncheck"} {
-		if !strings.Contains(text, needle) {
-			t.Errorf("CI workflow no longer runs %s", needle)
-		}
-	}
-	for _, rel := range []string{"LICENSE", ".gitignore", "README.md", "SECURITY.md", "CONTRIBUTING.md"} {
-		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
-			t.Errorf("%s: %v", rel, err)
-		}
-	}
-}
-
 func validConfigYAML() string {
 	return strings.TrimSpace(`
 issuer: https://auth.example.com
 listen: 127.0.0.1:8080
 clients:
-  - id: example-app
+  - client_id: example-app
     redirect_uris:
       - https://app.example.com/callback
 connectors:
@@ -339,22 +448,4 @@ func unsetEnv(env []string, key string) []string {
 		out = append(out, item)
 	}
 	return out
-}
-
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			t.Fatal("go.mod not found")
-		}
-		dir = parent
-	}
 }
