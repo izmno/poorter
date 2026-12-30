@@ -163,7 +163,7 @@ func TestLoadConfigReadsAudienceAndTokenLifetime(t *testing.T) {
 }
 
 func TestLoadConfigRejectsAccessTokenLifetimeOutOfBounds(t *testing.T) {
-	for _, lifetime := range []string{"30s", "2h"} {
+	for _, lifetime := range []string{"30s", "11m", "90s500ms", "2h"} {
 		path := filepath.Join(t.TempDir(), "poorter.yaml")
 		content := "issuer: https://auth.example.com\naccess_token_lifetime: " + lifetime + "\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n"
 		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -178,6 +178,23 @@ func TestLoadConfigRejectsAccessTokenLifetimeOutOfBounds(t *testing.T) {
 		if err == nil {
 			t.Fatalf("lifetime %s was accepted", lifetime)
 		}
+	}
+}
+
+func TestLoadConfigRejectsZeroTokenRateLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poorter.yaml")
+	content := "issuer: https://auth.example.com\ntoken_rate_limit: 0\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadConfig(path, func(name string) (string, bool) {
+		if name == "POORTER_TEST_SECRET" {
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
+		}
+		return "", false
+	})
+	if err == nil {
+		t.Fatal("token_rate_limit 0 was accepted")
 	}
 }
 

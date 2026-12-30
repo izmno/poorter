@@ -107,6 +107,14 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !rec.ConsumedAt.IsZero() || !rec.RevokedAt.IsZero() {
+		if _, consumeErr := Consume(r.Context(), h.codes, code, now); consumeErr != nil &&
+			!errors.Is(consumeErr, store.ErrAuthorizationCodeReplay) &&
+			!errors.Is(consumeErr, store.ErrAuthorizationCodeRevoked) &&
+			!errors.Is(consumeErr, store.ErrAuthorizationCodeExpired) &&
+			!errors.Is(consumeErr, store.ErrAuthorizationCodeNotFound) {
+			writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+			return
+		}
 		h.revokeIssuedTokens(r, rec.CodeHash, now)
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
@@ -147,6 +155,10 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if h.beforeStoreToken != nil {
+		h.beforeStoreToken()
+	}
+
 	accessToken, idToken, jti, expiresIn, err := h.issueTokens(r, consumed, client.ID, now)
 	if err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
@@ -169,6 +181,8 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		}
 		if !stored.RevokedAt.IsZero() {
 			h.revokeIssuedTokens(r, consumed.CodeHash, now)
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+			return
 		}
 	}
 

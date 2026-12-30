@@ -81,6 +81,7 @@ type Config struct {
 	AccessTokenLifetime    time.Duration
 	AccessTokenLifetimeRaw string
 	TokenRateLimit         int
+	TokenRateLimitSet      bool
 	Clients                []Client
 	Registry               *clients.Registry
 	CIMD                   clients.Policy
@@ -542,6 +543,7 @@ func buildConfig(values map[string]any) *Config {
 	}
 	if v, ok := values["token_rate_limit"].(int); ok {
 		cfg.TokenRateLimit = v
+		cfg.TokenRateLimitSet = true
 	}
 	if items, ok := values["clients"].([]map[string]any); ok {
 		for _, item := range items {
@@ -657,12 +659,12 @@ func validateTokenSettings(file string, cfg *Config) error {
 		cfg.AccessTokenLifetime = 10 * time.Minute
 	} else {
 		lifetime, err := time.ParseDuration(raw)
-		if err != nil || lifetime < time.Minute || lifetime > time.Hour {
+		if err != nil || lifetime < time.Minute || lifetime > 10*time.Minute || lifetime%time.Second != 0 {
 			return configErrorf(file, "invalid value for key %q", "access_token_lifetime")
 		}
 		cfg.AccessTokenLifetime = lifetime
 	}
-	if cfg.TokenRateLimit == 0 {
+	if !cfg.TokenRateLimitSet {
 		cfg.TokenRateLimit = 60
 	}
 	if cfg.TokenRateLimit < 1 || cfg.TokenRateLimit > 10000 {

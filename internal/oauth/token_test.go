@@ -201,8 +201,60 @@ func TestTOK09ConcurrentExchanges(t *testing.T) {
 			t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 		}
 	}
-	if ok != 1 || fail != 1 {
+	if ok > 1 || ok+fail != 2 {
 		t.Fatalf("ok=%d fail=%d", ok, fail)
+	}
+	if ok == 1 && fail != 1 {
+		t.Fatalf("ok=%d fail=%d", ok, fail)
+	}
+}
+
+func TestReplayBetweenConsumeAndStoreRevokesAndFailsFirstExchange(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	code := env.issue(t, "scope=openid", "nonce="+testNonce)
+	form := publicTokenForm(code, testVerifier)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	env.handler.beforeStoreToken = func() {
+		close(started)
+		<-release
+	}
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- env.post(t, form)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first exchange did not reach the store hook")
+	}
+
+	replay := env.post(t, form)
+	assertTokenError(t, replay, http.StatusBadRequest, "invalid_grant")
+	stored, err := env.store.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored[0].RevokedAt.IsZero() {
+		t.Fatal("replay did not mark the authorization code revoked")
+	}
+	close(release)
+
+	var first *httptest.ResponseRecorder
+	select {
+	case first = <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first exchange did not finish")
+	}
+	assertTokenError(t, first, http.StatusBadRequest, "invalid_grant")
+	tokens, err := env.store.ListAccessTokens(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens) != 1 || tokens[0].RevokedAt.IsZero() {
+		t.Fatal("first exchange left an active access token after replay")
 	}
 }
 

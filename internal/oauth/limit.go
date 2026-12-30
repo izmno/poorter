@@ -6,11 +6,15 @@ import (
 	"time"
 )
 
+const maxTrackedRateLimitIPs = 4096
+
 type ipLimiter struct {
 	mu     sync.Mutex
 	limit  int
 	window time.Duration
+	maxIPs int
 	hits   map[string][]time.Time
+	order  []string
 }
 
 func newIPLimiter(limit int, window time.Duration) *ipLimiter {
@@ -23,6 +27,7 @@ func newIPLimiter(limit int, window time.Duration) *ipLimiter {
 	return &ipLimiter{
 		limit:  limit,
 		window: window,
+		maxIPs: maxTrackedRateLimitIPs,
 		hits:   map[string][]time.Time{},
 	}
 }
@@ -43,6 +48,9 @@ func (l *ipLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 			kept = append(kept, hit)
 		}
 	}
+	if _, seen := l.hits[ip]; !seen {
+		l.rememberLocked(ip)
+	}
 	if len(kept) >= l.limit {
 		l.hits[ip] = kept
 		retry := l.window - now.Sub(kept[0])
@@ -52,25 +60,28 @@ func (l *ipLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 		return false, retry
 	}
 	l.hits[ip] = append(kept, now)
-	if len(l.hits) > 4096 {
-		l.pruneLocked(cutoff)
+	if len(l.hits) > l.maxIPs {
+		l.evictOldestLocked()
 	}
 	return true, 0
 }
 
-func (l *ipLimiter) pruneLocked(cutoff time.Time) {
-	for ip, hits := range l.hits {
-		alive := hits[:0]
-		for _, hit := range hits {
-			if hit.After(cutoff) {
-				alive = append(alive, hit)
-			}
-		}
-		if len(alive) == 0 {
-			delete(l.hits, ip)
+func (l *ipLimiter) rememberLocked(ip string) {
+	l.order = append(l.order, ip)
+	for len(l.hits) >= l.maxIPs && len(l.order) > 0 {
+		l.evictOldestLocked()
+	}
+}
+
+func (l *ipLimiter) evictOldestLocked() {
+	for len(l.order) > 0 {
+		oldest := l.order[0]
+		l.order = l.order[1:]
+		if _, ok := l.hits[oldest]; !ok {
 			continue
 		}
-		l.hits[ip] = alive
+		delete(l.hits, oldest)
+		return
 	}
 }
 

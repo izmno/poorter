@@ -130,6 +130,7 @@ type Handler struct {
 	now                 func() time.Time
 	randRead            func([]byte) (int, error)
 	log                 func(msg string)
+	beforeStoreToken    func()
 	mux                 *http.ServeMux
 }
 
