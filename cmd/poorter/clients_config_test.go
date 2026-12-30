@@ -13,7 +13,7 @@ func TestCheckConfigAcceptsStaticClients(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["https://app.example.com/callback"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 	}
@@ -27,7 +27,7 @@ func TestCheckConfigAcceptsLoopbackHTTPRedirectURI(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["http://127.0.0.1:8080/callback"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 	}
@@ -43,7 +43,7 @@ func TestCheckConfigRefusesDuplicateClientID(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["https://app.example.com/other"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -57,7 +57,7 @@ func TestCheckConfigRefusesNonLoopbackHTTPRedirectURI(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["http://app.example.com/callback"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -74,7 +74,7 @@ func TestCheckConfigRedirectUserinfoPasswordNeverPrinted(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["https://user:pass@app.example.com/callback"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -91,7 +91,7 @@ func TestCheckConfigRefusesDotPathRedirectURI(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["https://app.example.com/callback/../evil"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -105,7 +105,7 @@ func TestCheckConfigRefusesRedirectURIFragment(t *testing.T) {
   - client_id: web-app
     redirect_uris: ["https://app.example.com/callback#x"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -122,7 +122,7 @@ func TestCheckConfigRefusesClientWithoutRedirectURI(t *testing.T) {
   - client_id: web-app
     redirect_uris: []
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -138,7 +138,7 @@ func TestCheckConfigRefusesConfidentialClientWithoutSecret(t *testing.T) {
     confidential: true
     client_secret_env: API_SECRET
 `))
-	got := runBinUnset(t, []string{"API_SECRET"}, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBinUnset(t, []string{"API_SECRET"}, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -155,7 +155,7 @@ func TestCheckConfigRefusesConfidentialClientWithoutSecret(t *testing.T) {
 		t.Fatal("output contained a secret")
 	}
 
-	empty := runBinUnset(t, []string{"API_SECRET"}, []string{"POORTER_MASTER_KEY=master-value", "API_SECRET="}, "check-config", "--config", path)
+	empty := runBinUnset(t, []string{"API_SECRET"}, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "API_SECRET="}, "check-config", "--config", path)
 	if empty.code == 0 {
 		t.Fatal("expected non-zero exit for empty secret env")
 	}
@@ -174,7 +174,7 @@ func TestCheckConfigRefusesConfidentialClientWithoutSecret(t *testing.T) {
     redirect_uris: ["https://api.example.com/callback"]
     confidential: true
 `))
-	got = runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", missingRef)
+	got = runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", missingRef)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit for missing secret reference")
 	}
@@ -191,7 +191,7 @@ func TestCheckConfigAcceptsConfidentialClientWithSecret(t *testing.T) {
     client_secret_env: API_SECRET
 `))
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"API_SECRET=s3cr3t-value",
 	}, "check-config", "--config", path)
 	if got.code != 0 {
@@ -212,7 +212,7 @@ func TestLoadConfigConfidentialClientHoldsEnvSecret(t *testing.T) {
 	cfg, err := LoadConfig(path, func(name string) (string, bool) {
 		switch name {
 		case "POORTER_MASTER_KEY":
-			return "master-value", true
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
 		case "API_SECRET":
 			return "s3cr3t-value", true
 		default:
@@ -253,7 +253,7 @@ func TestCheckConfigRefusesHTTPSClientID(t *testing.T) {
   - client_id: `+tc.id+`
     redirect_uris: ["https://app.example.com/callback"]
 `))
-			got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+			got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 			if got.code == 0 {
 				t.Fatal("expected non-zero exit")
 			}
@@ -267,7 +267,7 @@ issuer: https://auth.example.com
 keys:
   master_key_env: POORTER_MASTER_KEY
 `)+"\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 	}
@@ -283,7 +283,7 @@ func TestLoadConfigStaticClientLookupAndPreApproved(t *testing.T) {
 `))
 	cfg, err := LoadConfig(path, func(name string) (string, bool) {
 		if name == "POORTER_MASTER_KEY" {
-			return "master-value", true
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
 		}
 		return "", false
 	})
@@ -310,7 +310,7 @@ func TestConfidentialSecretErrorDoesNotPrintSecret(t *testing.T) {
     client_secret_env: API_SECRET
 `)+"cleints: []\n")
 	got := runBin(t, []string{
-		"POORTER_MASTER_KEY=master-value",
+		"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		"API_SECRET=s3cr3t-value",
 	}, "check-config", "--config", path)
 	if got.code == 0 {
@@ -328,7 +328,7 @@ func TestLiteralClientSecretRefusedWithoutPrintingValue(t *testing.T) {
     confidential: true
     client_secret_env: SuperSecretValue
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
