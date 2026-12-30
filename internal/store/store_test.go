@@ -8,9 +8,25 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func syscallUmask(mask int) int {
+	return syscall.Umask(mask)
+}
+
+func assertMode0600(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("%s mode = %o, want 0600", path, info.Mode().Perm())
+	}
+}
 
 func TestOpenSQLiteAndMySQL(t *testing.T) {
 	ctx := context.Background()
@@ -61,9 +77,82 @@ func TestOpenErrorOmitsPasswordAndDSN(t *testing.T) {
 
 func TestRedactSecrets(t *testing.T) {
 	dsn := "poorter:db-secret-pw@tcp(127.0.0.1:3306)/poorter"
-	got := redactSecrets("dial failed for "+dsn+" password db-secret-pw", dsn)
+	got := redactSecrets("dial failed for "+dsn+" while opening poorter", dsn)
 	if strings.Contains(got, "db-secret-pw") || strings.Contains(got, dsn) {
 		t.Fatalf("redacted = %q", got)
+	}
+	if !strings.Contains(got, "while opening poorter") {
+		t.Fatalf("redaction mangled unrelated text: %q", got)
+	}
+
+	same := "app:poorter@tcp(127.0.0.1:3306)/poorter"
+	got = redactSecrets("cannot reach database poorter using "+same, same)
+	if strings.Contains(got, same) {
+		t.Fatalf("DSN was not redacted: %q", got)
+	}
+	if !strings.Contains(got, "cannot reach database poorter") {
+		t.Fatalf("password redaction mangled unrelated text: %q", got)
+	}
+}
+
+func TestMySQLDSNRequiresVerifiedTLS(t *testing.T) {
+	remote := "poorter:db-secret-pw@tcp(db.example.com:3306)/poorter"
+	got, err := prepareMySQLDSN(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "poorter_tls=db.example.com") {
+		t.Fatalf("prepared DSN missing verified TLS option")
+	}
+
+	for _, dsn := range []string{
+		remote + "?tls=false",
+		remote + "?tls=true",
+		remote + "?tls=skip-verify",
+		remote + "?ssl=false",
+	} {
+		if _, err := prepareMySQLDSN(dsn); err == nil {
+			t.Fatalf("DSN with insecure TLS was accepted")
+		} else if strings.Contains(err.Error(), "db-secret-pw") || strings.Contains(err.Error(), dsn) {
+			t.Fatal("TLS refusal contained the DSN or password")
+		}
+	}
+
+	local := "poorter:poorter@tcp(127.0.0.1:3306)/poorter"
+	got, err = prepareMySQLDSN(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != local {
+		t.Fatalf("loopback DSN was rewritten")
+	}
+	if _, err := prepareMySQLDSN(local + "?tls=false"); err != nil {
+		t.Fatalf("loopback plaintext was refused: %v", err)
+	}
+	if _, err := prepareMySQLDSN("poorter:poorter@unix(/tmp/mysql.sock)/poorter"); err != nil {
+		t.Fatalf("unix socket DSN was refused: %v", err)
+	}
+}
+
+func TestSQLiteDatabaseFileMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mode.db")
+	old := syscallUmask(0)
+	defer syscallUmask(old)
+
+	st, err := Open(context.Background(), DriverSQLite, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if _, err := st.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertMode0600(t, path)
+	for _, sidecar := range []string{path + "-journal", path + "-wal", path + "-shm"} {
+		if _, err := os.Stat(sidecar); err == nil {
+			assertMode0600(t, sidecar)
+		}
 	}
 }
 
@@ -77,10 +166,56 @@ func TestShippedMigrationsUsePoorterPrefix(t *testing.T) {
 			t.Fatalf("%s ships no migrations", driver)
 		}
 		for _, migration := range migrations {
-			if err := validateMigration(migration); err != nil {
+			if err := validateMigration(driver, migration); err != nil {
 				t.Fatalf("%s %s: %v", driver, migration.Version, err)
 			}
 		}
+	}
+}
+
+func TestMigrationRejectsUnprefixedTables(t *testing.T) {
+	cases := []string{
+		`CREATE TABLE orders (id INTEGER)`,
+		`DROP TABLE orders`,
+		`ALTER TABLE orders ADD COLUMN sku TEXT`,
+		`INSERT INTO orders (id) VALUES (1)`,
+		`UPDATE orders SET sku = 'a'`,
+		`DELETE FROM orders`,
+		`CREATE INDEX orders_sku ON orders (sku)`,
+		`RENAME TABLE orders TO archive`,
+		`TRUNCATE TABLE orders`,
+	}
+	for _, sql := range cases {
+		err := validateMigration(DriverSQLite, Migration{Version: "bad", SQL: sql})
+		if err == nil {
+			t.Errorf("unprefixed statement was accepted: %s", sql)
+		}
+	}
+	if err := validateMigration(DriverSQLite, Migration{Version: "ok", SQL: `INSERT INTO poorter_schema_migrations (version, applied_at) VALUES ('x', 'y')`}); err != nil {
+		t.Fatalf("prefixed insert was refused: %v", err)
+	}
+}
+
+func TestMySQLMigrationMustBeOneIdempotentStatement(t *testing.T) {
+	err := validateMigration(DriverMySQL, Migration{
+		Version: "multi",
+		SQL:     "CREATE TABLE IF NOT EXISTS poorter_a (id INTEGER);\nCREATE TABLE IF NOT EXISTS poorter_b (id INTEGER);",
+	})
+	if err == nil {
+		t.Fatal("multi-statement MySQL migration was accepted")
+	}
+	err = validateMigration(DriverMySQL, Migration{
+		Version: "create",
+		SQL:     "CREATE TABLE poorter_a (id INTEGER);",
+	})
+	if err == nil {
+		t.Fatal("non-idempotent MySQL CREATE TABLE was accepted")
+	}
+	if err := validateMigration(DriverMySQL, Migration{
+		Version: "ok",
+		SQL:     "CREATE TABLE IF NOT EXISTS poorter_a (id INTEGER);",
+	}); err != nil {
+		t.Fatalf("idempotent MySQL migration was refused: %v", err)
 	}
 }
 
@@ -173,13 +308,17 @@ func TestFailedMigrationIsNotRecorded(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = st.Close() })
 
+			failingSQL := `
+CREATE TABLE poorter_halfway (id INTEGER);
+INSERT INTO poorter_missing_table (id) VALUES (1);
+`
+			if tc.driver == DriverMySQL {
+				failingSQL = `CREATE TABLE IF NOT EXISTS poorter_halfway (`
+			}
 			failing := []Migration{
 				{
 					Version: "0001_halfway",
-					SQL: `
-CREATE TABLE poorter_halfway (id INTEGER);
-INSERT INTO poorter_missing_table (id) VALUES (1);
-`,
+					SQL:     failingSQL,
 				},
 			}
 			_, err = st.migrate(ctx, failing)

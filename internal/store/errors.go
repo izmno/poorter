@@ -9,28 +9,24 @@ import (
 
 var (
 	userinfoPattern = regexp.MustCompile(`(?i)([^:\s/@]+):([^@\s]+)@`)
-	passwordQuery   = regexp.MustCompile(`(?i)(password|passwd|pwd)=([^&\s]+)`)
+	passwordQuery   = regexp.MustCompile(`(?i)\b(password|passwd|pwd)=([^&\s]+)`)
 )
 
 func sanitizeError(err error, dsn string) error {
 	if err == nil {
 		return nil
 	}
-	msg := err.Error()
-	msg = redactSecrets(msg, dsn)
-	return fmt.Errorf("%s", msg)
+	return fmt.Errorf("%s", redactSecrets(err.Error(), dsn))
 }
 
 func redactSecrets(msg, dsn string) string {
 	if dsn != "" {
-		msg = strings.ReplaceAll(msg, dsn, "[redacted]")
+		msg = replaceExact(msg, dsn, "[redacted]")
 		if decoded, err := url.QueryUnescape(dsn); err == nil && decoded != dsn {
-			msg = strings.ReplaceAll(msg, decoded, "[redacted]")
+			msg = replaceExact(msg, decoded, "[redacted]")
 		}
-		for _, secret := range secretsFromDSN(dsn) {
-			if secret != "" {
-				msg = strings.ReplaceAll(msg, secret, "[redacted]")
-			}
+		if userinfo := dsnUserinfo(dsn); userinfo != "" {
+			msg = replaceExact(msg, userinfo+"@", "[redacted]@")
 		}
 	}
 	msg = userinfoPattern.ReplaceAllString(msg, "[redacted]@")
@@ -38,27 +34,18 @@ func redactSecrets(msg, dsn string) string {
 	return msg
 }
 
-func secretsFromDSN(dsn string) []string {
-	var secrets []string
-	if dsn == "" {
-		return secrets
+func replaceExact(msg, target, replacement string) string {
+	if target == "" {
+		return msg
 	}
-	secrets = append(secrets, dsn)
+	return strings.ReplaceAll(msg, target, replacement)
+}
 
-	trimmed := strings.TrimPrefix(dsn, "mysql://")
-	if at := strings.LastIndex(trimmed, "@"); at > 0 {
-		userinfo := trimmed[:at]
-		if colon := strings.Index(userinfo, ":"); colon >= 0 && colon+1 < len(userinfo) {
-			secrets = append(secrets, userinfo[colon+1:])
-			if decoded, err := url.QueryUnescape(userinfo[colon+1:]); err == nil {
-				secrets = append(secrets, decoded)
-			}
-		}
+func dsnUserinfo(dsn string) string {
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(dsn, "mysql://"), "sqlite://")
+	at := strings.LastIndex(trimmed, "@")
+	if at <= 0 {
+		return ""
 	}
-	if u, err := url.Parse(dsn); err == nil && u.User != nil {
-		if pw, ok := u.User.Password(); ok {
-			secrets = append(secrets, pw)
-		}
-	}
-	return secrets
+	return trimmed[:at]
 }

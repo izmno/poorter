@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -54,6 +56,11 @@ func Open(ctx context.Context, driver, dsn string) (*SQLStore, error) {
 	if err != nil {
 		return nil, sanitizeError(err, dsn)
 	}
+	if driver == DriverSQLite {
+		if err := prepareSQLiteFile(dsn); err != nil {
+			return nil, sanitizeError(err, dsn)
+		}
+	}
 	db, err := sql.Open(sqlDriver, sqlDSN)
 	if err != nil {
 		return nil, sanitizeError(fmt.Errorf("cannot open database: %w", err), dsn)
@@ -71,18 +78,82 @@ func Open(ctx context.Context, driver, dsn string) (*SQLStore, error) {
 		_ = db.Close()
 		return nil, sanitizeError(fmt.Errorf("cannot reach database: %w", err), dsn)
 	}
-	return &SQLStore{driver: driver, dsn: dsn, db: db}, nil
+	store := &SQLStore{driver: driver, dsn: dsn, db: db}
+	if err := store.restrictSQLiteFiles(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
 }
 
 func sqlOpenArgs(driver, dsn string) (string, string, error) {
 	switch driver {
 	case DriverMySQL:
-		return "mysql", dsn, nil
+		prepared, err := prepareMySQLDSN(dsn)
+		if err != nil {
+			return "", "", err
+		}
+		return "mysql", prepared, nil
 	case DriverSQLite:
 		return "sqlite", sqliteDSN(dsn), nil
 	default:
 		return "", "", fmt.Errorf("unknown database type for setting store.driver")
 	}
+}
+
+func sqliteFilePath(dsn string) string {
+	path := strings.TrimSpace(dsn)
+	path = strings.TrimPrefix(path, "file:")
+	if i := strings.Index(path, "?"); i >= 0 {
+		path = path[:i]
+	}
+	return path
+}
+
+func prepareSQLiteFile(dsn string) error {
+	path := sqliteFilePath(dsn)
+	if path == "" || path == ":memory:" || strings.HasPrefix(path, "file::memory:") {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil && filepath.Dir(path) != "." {
+		return fmt.Errorf("cannot create SQLite directory")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return fmt.Errorf("cannot create SQLite database file")
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("cannot create SQLite database file")
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("cannot set SQLite database file mode")
+	}
+	return nil
+}
+
+func (s *SQLStore) restrictSQLiteFiles() error {
+	if s.driver != DriverSQLite {
+		return nil
+	}
+	path := sqliteFilePath(s.dsn)
+	if path == "" || path == ":memory:" {
+		return nil
+	}
+	for _, candidate := range []string{path, path + "-journal", path + "-wal", path + "-shm"} {
+		info, err := os.Stat(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("cannot read SQLite database file mode")
+		}
+		if info.Mode().Perm() != 0o600 {
+			if err := os.Chmod(candidate, 0o600); err != nil {
+				return fmt.Errorf("cannot set SQLite database file mode")
+			}
+		}
+	}
+	return nil
 }
 
 func sqliteDSN(dsn string) string {

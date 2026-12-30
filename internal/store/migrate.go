@@ -28,6 +28,11 @@ func (s *SQLStore) Migrate(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	for _, migration := range migrations {
+		if err := validateMigration(s.driver, migration); err != nil {
+			return 0, err
+		}
+	}
 	return s.migrate(ctx, migrations)
 }
 
@@ -58,13 +63,16 @@ func (s *SQLStore) migrate(ctx context.Context, migrations []Migration) (int, er
 
 	count := 0
 	for _, migration := range migrations {
-		if err := validateMigration(migration); err != nil {
+		if err := validateMigration(s.driver, migration); err != nil {
 			return count, err
 		}
 		if applied[migration.Version] {
 			continue
 		}
 		if err := s.applyMigration(ctx, conn, migration); err != nil {
+			return count, err
+		}
+		if err := s.restrictSQLiteFiles(); err != nil {
 			return count, err
 		}
 		applied[migration.Version] = true
@@ -102,11 +110,20 @@ func shippedMigrations(driver string) ([]Migration, error) {
 	return out, nil
 }
 
-func validateMigration(migration Migration) error {
+func validateMigration(driver string, migration Migration) error {
 	if strings.TrimSpace(migration.Version) == "" {
 		return fmt.Errorf("migration version is empty")
 	}
-	for _, stmt := range splitSQL(migration.SQL) {
+	stmts := splitSQL(migration.SQL)
+	if len(stmts) == 0 {
+		return fmt.Errorf("migration %s has no statements", migration.Version)
+	}
+	if driver == DriverMySQL {
+		if err := validateMySQLMigration(migration, stmts); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range stmts {
 		if err := rejectUnprefixedTable(stmt); err != nil {
 			return err
 		}
@@ -114,26 +131,136 @@ func validateMigration(migration Migration) error {
 	return nil
 }
 
-func rejectUnprefixedTable(stmt string) error {
-	trimmed := strings.TrimSpace(stmt)
-	upper := strings.ToUpper(trimmed)
-	var rest string
-	switch {
-	case strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS "):
-		rest = strings.TrimSpace(trimmed[len("CREATE TABLE IF NOT EXISTS "):])
-	case strings.HasPrefix(upper, "CREATE TABLE "):
-		rest = strings.TrimSpace(trimmed[len("CREATE TABLE "):])
-	default:
-		return nil
+// MySQL auto-commits DDL, so each MySQL migration must be one statement that
+// can be retried after a failure without leaving an unrecorded partial change.
+func validateMySQLMigration(migration Migration, stmts []string) error {
+	if len(stmts) != 1 {
+		return fmt.Errorf("MySQL migration %s must contain one idempotent statement", migration.Version)
 	}
-	name := tableNameToken(rest)
-	if name == "" {
-		return fmt.Errorf("migration creates a table without a name")
-	}
-	if !strings.HasPrefix(strings.ToLower(name), "poorter_") {
-		return fmt.Errorf("migration creates a table without the poorter_ prefix")
+	if !mysqlStatementIdempotent(stmts[0]) {
+		return fmt.Errorf("MySQL migration %s must be idempotent", migration.Version)
 	}
 	return nil
+}
+
+func mysqlStatementIdempotent(stmt string) bool {
+	upper := strings.ToUpper(strings.Join(strings.Fields(stmt), " "))
+	return strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS ") ||
+		strings.HasPrefix(upper, "DROP TABLE IF EXISTS ")
+}
+
+func rejectUnprefixedTable(stmt string) error {
+	names, required := tableNamesFromStatement(stmt)
+	if required && len(names) == 0 {
+		return fmt.Errorf("migration names a table without the poorter_ prefix")
+	}
+	for _, name := range names {
+		if name == "" || !strings.HasPrefix(strings.ToLower(name), "poorter_") {
+			return fmt.Errorf("migration names a table without the poorter_ prefix")
+		}
+	}
+	return nil
+}
+
+func tableNamesFromStatement(stmt string) ([]string, bool) {
+	trimmed := strings.TrimSpace(stmt)
+	upper := strings.ToUpper(strings.Join(strings.Fields(trimmed), " "))
+	switch {
+	case strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS "):
+		return []string{tableNameToken(afterKeyword(trimmed, "CREATE TABLE IF NOT EXISTS"))}, true
+	case strings.HasPrefix(upper, "CREATE TABLE "):
+		return []string{tableNameToken(afterKeyword(trimmed, "CREATE TABLE"))}, true
+	case strings.HasPrefix(upper, "DROP TABLE IF EXISTS "):
+		return tableNameList(afterKeyword(trimmed, "DROP TABLE IF EXISTS")), true
+	case strings.HasPrefix(upper, "DROP TABLE "):
+		return tableNameList(afterKeyword(trimmed, "DROP TABLE")), true
+	case strings.HasPrefix(upper, "ALTER TABLE "):
+		return []string{tableNameToken(afterKeyword(trimmed, "ALTER TABLE"))}, true
+	case strings.HasPrefix(upper, "INSERT INTO "):
+		return []string{tableNameToken(afterKeyword(trimmed, "INSERT INTO"))}, true
+	case strings.HasPrefix(upper, "REPLACE INTO "):
+		return []string{tableNameToken(afterKeyword(trimmed, "REPLACE INTO"))}, true
+	case strings.HasPrefix(upper, "UPDATE "):
+		return []string{tableNameToken(afterKeyword(trimmed, "UPDATE"))}, true
+	case strings.HasPrefix(upper, "DELETE FROM "):
+		return []string{tableNameToken(afterKeyword(trimmed, "DELETE FROM"))}, true
+	case strings.HasPrefix(upper, "TRUNCATE TABLE "):
+		return []string{tableNameToken(afterKeyword(trimmed, "TRUNCATE TABLE"))}, true
+	case strings.HasPrefix(upper, "TRUNCATE "):
+		return []string{tableNameToken(afterKeyword(trimmed, "TRUNCATE"))}, true
+	case strings.HasPrefix(upper, "RENAME TABLE "):
+		return renameTableNames(afterKeyword(trimmed, "RENAME TABLE")), true
+	case strings.Contains(upper, " INDEX ") && (strings.HasPrefix(upper, "CREATE ") || strings.HasPrefix(upper, "DROP ")):
+		return indexTableNames(trimmed), true
+	default:
+		return nil, false
+	}
+}
+
+func afterKeyword(stmt, keyword string) string {
+	fields := strings.Fields(stmt)
+	want := strings.Fields(keyword)
+	if len(fields) < len(want) {
+		return ""
+	}
+	return strings.TrimSpace(stmt[indexAfterFields(stmt, len(want)):])
+}
+
+func indexAfterFields(stmt string, n int) int {
+	seen := 0
+	inField := false
+	for i, r := range stmt {
+		if r == ' ' || r == '\n' || r == '\t' {
+			if inField {
+				seen++
+				inField = false
+				if seen == n {
+					return i
+				}
+			}
+			continue
+		}
+		inField = true
+	}
+	return len(stmt)
+}
+
+func tableNameList(rest string) []string {
+	var names []string
+	for _, part := range strings.Split(rest, ",") {
+		name := tableNameToken(part)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func renameTableNames(rest string) []string {
+	var names []string
+	for _, part := range strings.Split(rest, ",") {
+		sides := strings.Split(part, " TO ")
+		if len(sides) != 2 {
+			sides = strings.Split(strings.ToUpper(part), " TO ")
+			if len(sides) != 2 {
+				continue
+			}
+			// Re-split the original part using a case-insensitive TO.
+			idx := strings.Index(strings.ToUpper(part), " TO ")
+			sides = []string{part[:idx], part[idx+4:]}
+		}
+		names = append(names, tableNameToken(sides[0]), tableNameToken(sides[1]))
+	}
+	return names
+}
+
+func indexTableNames(stmt string) []string {
+	upper := strings.ToUpper(stmt)
+	idx := strings.Index(upper, " ON ")
+	if idx < 0 {
+		return nil
+	}
+	return []string{tableNameToken(stmt[idx+4:])}
 }
 
 func tableNameToken(rest string) string {

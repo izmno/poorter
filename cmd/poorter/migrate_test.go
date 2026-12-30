@@ -75,6 +75,25 @@ func TestMigrateUnknownDriverNamesSetting(t *testing.T) {
 	}
 }
 
+func TestMigrateRefusesRemoteMySQLWithoutVerifiedTLS(t *testing.T) {
+	path := writeMigrateConfig(t, "mysql")
+	dsn := "poorter:db-secret-pw@tcp(db.example.com:3306)/poorter?tls=false"
+	got := runBin(t, []string{
+		"POORTER_MASTER_KEY=master-value",
+		"POORTER_STORE_DSN=" + dsn,
+	}, "migrate", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	combined := got.stdout + got.stderr
+	if strings.Contains(combined, "db-secret-pw") || strings.Contains(combined, dsn) {
+		t.Fatal("output contained the DSN or password")
+	}
+	if !strings.Contains(got.stderr, "TLS") {
+		t.Fatalf("stderr = %q, want TLS refusal", got.stderr)
+	}
+}
+
 func TestMigrateUnreachableDatabaseOmitsPassword(t *testing.T) {
 	path := writeMigrateConfig(t, "mysql")
 	dsn := "poorter:db-secret-pw@tcp(127.0.0.1:1)/poorter"
