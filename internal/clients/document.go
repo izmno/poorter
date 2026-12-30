@@ -69,10 +69,8 @@ func parseMetadataDocument(fetchedURL string, body []byte) (Client, error) {
 	if raw == nil {
 		return Client{}, documentErrorf("metadata document is not a JSON object")
 	}
-	for key := range raw {
-		if _, bad := refusedDocumentKeys[strings.ToLower(key)]; bad {
-			return Client{}, documentErrorf("metadata document contains a refused field")
-		}
+	if err := refuseForbiddenFields(body); err != nil {
+		return Client{}, err
 	}
 	if err := refusePrivateKeyMaterial(raw); err != nil {
 		return Client{}, err
@@ -191,6 +189,43 @@ func refuseAuthMethod(method string) error {
 	}
 	if method != "none" {
 		return documentErrorf("metadata document has an unknown authentication method")
+	}
+	return nil
+}
+
+func refuseForbiddenFields(body []byte) error {
+	return refuseForbiddenValue(bytes.TrimSpace(body))
+}
+
+func refuseForbiddenValue(raw json.RawMessage) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil
+	}
+	switch raw[0] {
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return documentErrorf("metadata document is not a JSON object")
+		}
+		for key, value := range obj {
+			if _, bad := refusedDocumentKeys[strings.ToLower(key)]; bad {
+				return documentErrorf("metadata document contains a refused field")
+			}
+			if err := refuseForbiddenValue(value); err != nil {
+				return err
+			}
+		}
+	case '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return documentErrorf("metadata document field is invalid")
+		}
+		for _, item := range items {
+			if err := refuseForbiddenValue(item); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

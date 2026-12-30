@@ -549,6 +549,7 @@ func buildConfig(values map[string]any) *Config {
 	if m, ok := values["cimd"].(map[string]any); ok {
 		if v, ok := m["mode"].(string); ok {
 			cfg.CIMD.Mode = v
+			cfg.CIMD.ModeSet = true
 		}
 		if items, ok := m["allowlist"].([]map[string]any); ok {
 			for _, item := range items {

@@ -28,7 +28,7 @@ type documentCache struct {
 }
 
 func newDocumentCache(limit int) *documentCache {
-	if limit <= 0 {
+	if limit <= 0 || limit > maxCacheEntries {
 		limit = maxCacheEntries
 	}
 	return &documentCache{

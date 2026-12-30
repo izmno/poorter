@@ -22,9 +22,11 @@ type AllowlistEntry struct {
 	RedirectURIs []string
 }
 
-// Policy is the operator CIMD policy. An empty Mode means allowlist.
+// Policy is the operator CIMD policy. An empty Mode means allowlist unless
+// ModeSet is true, which records that cimd.mode was present in config.
 type Policy struct {
 	Mode      string
+	ModeSet   bool
 	Allowlist []AllowlistEntry
 	Patterns  []string
 }
@@ -33,10 +35,11 @@ type Policy struct {
 func NormalizePolicy(p Policy) Policy {
 	out := Policy{
 		Mode:      p.Mode,
+		ModeSet:   p.ModeSet,
 		Allowlist: make([]AllowlistEntry, len(p.Allowlist)),
 		Patterns:  append([]string(nil), p.Patterns...),
 	}
-	if strings.TrimSpace(out.Mode) == "" {
+	if strings.TrimSpace(out.Mode) == "" && !out.ModeSet {
 		out.Mode = ModeAllowlist
 	}
 	for i, entry := range p.Allowlist {
@@ -52,6 +55,9 @@ func NormalizePolicy(p Policy) Policy {
 // Errors name the setting.
 func ValidatePolicy(p Policy) error {
 	p = NormalizePolicy(p)
+	if strings.TrimSpace(p.Mode) == "" {
+		return clientErrorf("invalid value for key %q", "cimd.mode")
+	}
 	switch p.Mode {
 	case ModeAllowlist, ModePattern:
 	default:

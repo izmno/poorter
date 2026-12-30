@@ -13,7 +13,7 @@ keys:
 `)+"\n")
 	cfg, err := LoadConfig(path, func(name string) (string, bool) {
 		if name == "POORTER_MASTER_KEY" {
-			return "master-value", true
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
 		}
 		return "", false
 	})
@@ -33,7 +33,7 @@ cimd:
 keys:
   master_key_env: POORTER_MASTER_KEY
 `)+"\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -51,7 +51,7 @@ cimd:
 keys:
   master_key_env: POORTER_MASTER_KEY
 `)+"\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}
@@ -71,7 +71,7 @@ cimd:
 keys:
   master_key_env: POORTER_MASTER_KEY
 `)+"\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
 	}
@@ -86,9 +86,26 @@ cimd:
 keys:
   master_key_env: POORTER_MASTER_KEY
 `)+"\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code != 0 {
 		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+	}
+}
+
+func TestCheckConfigRefusesEmptyCIMDMode(t *testing.T) {
+	path := writeFile(t, "cimd-empty-mode.yaml", strings.TrimSpace(`
+issuer: https://auth.example.com
+cimd:
+  mode: ""
+keys:
+  master_key_env: POORTER_MASTER_KEY
+`)+"\n")
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "cimd.mode") {
+		t.Fatalf("stderr = %q, want cimd.mode", got.stderr)
 	}
 }
 
@@ -100,7 +117,7 @@ cimd:
 keys:
   master_key_env: POORTER_MASTER_KEY
 `)+"\n")
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
 	if got.code == 0 {
 		t.Fatal("expected non-zero exit")
 	}

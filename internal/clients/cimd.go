@@ -148,13 +148,15 @@ func (r *Resolver) resolveCIMD(ctx context.Context, clientID string) (Client, er
 		}
 	}
 
-	lifetime := lifetimeFromHeader(result.Header)
-	r.cache.put(cacheEntry{
-		key:       clientID,
-		client:    client,
-		fetchedAt: now,
-		expiresAt: now.Add(lifetime),
-	})
+	lifetime, cacheable := cacheFromHeader(result.Header)
+	if cacheable {
+		r.cache.put(cacheEntry{
+			key:       clientID,
+			client:    client,
+			fetchedAt: now,
+			expiresAt: now.Add(lifetime),
+		})
+	}
 	return cloneClient(client), nil
 }
 
@@ -171,33 +173,39 @@ func intersectRedirects(document, allowed []string) []string {
 	return out
 }
 
-func lifetimeFromHeader(header http.Header) time.Duration {
+func cacheFromHeader(header http.Header) (time.Duration, bool) {
 	if header == nil {
-		return minCacheLifetime
+		return minCacheLifetime, true
 	}
 	values := header.Values("Cache-Control")
 	if len(values) == 0 {
-		return minCacheLifetime
+		return minCacheLifetime, true
 	}
+	lifetime := minCacheLifetime
+	hasMaxAge := false
 	for _, raw := range values {
 		for _, part := range strings.Split(raw, ",") {
 			part = strings.TrimSpace(part)
-			key, value, ok := strings.Cut(part, "=")
-			if !ok {
+			if part == "" {
 				continue
 			}
-			if !strings.EqualFold(strings.TrimSpace(key), "max-age") {
+			key, value, hasValue := strings.Cut(part, "=")
+			name := strings.ToLower(strings.TrimSpace(key))
+			if name == "no-store" || name == "no-cache" {
+				return 0, false
+			}
+			if name != "max-age" || !hasValue || hasMaxAge {
 				continue
 			}
-			value = strings.Trim(strings.TrimSpace(value), `"`)
-			seconds, err := strconv.Atoi(value)
+			seconds, err := strconv.Atoi(strings.Trim(strings.TrimSpace(value), `"`))
 			if err != nil {
-				return minCacheLifetime
+				return minCacheLifetime, true
 			}
-			return cacheLifetime(true, seconds)
+			lifetime = cacheLifetime(true, seconds)
+			hasMaxAge = true
 		}
 	}
-	return minCacheLifetime
+	return lifetime, true
 }
 
 func transientFailure(err error) bool {
@@ -247,7 +255,7 @@ func (r *Resolver) Authorize(ctx context.Context, clientID, redirectURI string) 
 	if err != nil {
 		return AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
 	}
-	if redirectURI != "" && !client.AllowsRedirectURI(redirectURI) {
+	if redirectURI == "" || !client.AllowsRedirectURI(redirectURI) {
 		return AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
 	}
 	return AuthorizeResult{Client: client, Status: http.StatusOK}

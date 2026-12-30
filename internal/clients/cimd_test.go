@@ -73,6 +73,26 @@ func TestCIMD02DocumentClientIDMustEqualURL(t *testing.T) {
 	}
 }
 
+func TestCIMD03NestedSecretAndKeyFieldsRefused(t *testing.T) {
+	env := startCIMDEnv(t)
+	id := env.docURL("/oauth.json")
+	env.handler.setBody(`{"client_id":"` + id + `","redirect_uris":["https://client.example.com/cb"],"software_statement":{"client_secret":"s3cr3t-value","jwks_uri":"https://client.example.com/jwks.json"}}`)
+	res := env.resolverFor(Policy{
+		Mode: ModeAllowlist,
+		Allowlist: []AllowlistEntry{{
+			URL:          id,
+			RedirectURIs: []string{"https://client.example.com/cb"},
+		}},
+	})
+	_, err := res.Resolve(context.Background(), id)
+	if err == nil {
+		t.Fatal("nested secret or key field was accepted")
+	}
+	if strings.Contains(err.Error(), "s3cr3t-value") {
+		t.Fatal("error contained a secret")
+	}
+}
+
 func TestCIMD03PublicClientsOnly(t *testing.T) {
 	cases := []struct {
 		name string
@@ -122,6 +142,29 @@ func TestCIMD03PublicClientsOnly(t *testing.T) {
 				t.Fatal("refused document produced a confidential client")
 			}
 		})
+	}
+}
+
+func TestCIMD04MixedGrantAndResponseTypes(t *testing.T) {
+	env := startCIMDEnv(t)
+	id := env.docURL("/oauth.json")
+	env.handler.setBody(`{"client_id":"` + id + `","redirect_uris":["https://client.example.com/cb"],"grant_types":["authorization_code","implicit","refresh_token"],"response_types":["code","token"]}`)
+	res := env.resolverFor(Policy{
+		Mode: ModeAllowlist,
+		Allowlist: []AllowlistEntry{{
+			URL:          id,
+			RedirectURIs: []string{"https://client.example.com/cb"},
+		}},
+	})
+	got, err := res.Resolve(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got.GrantTypes, ",") != "authorization_code,refresh_token" {
+		t.Fatalf("grant_types = %v, want supported intersection", got.GrantTypes)
+	}
+	if strings.Join(got.ResponseTypes, ",") != "code" {
+		t.Fatalf("response_types = %v, want [code]", got.ResponseTypes)
 	}
 }
 
@@ -198,6 +241,51 @@ func TestCIMD05CacheLifetimeBounds(t *testing.T) {
 	}
 	if env2.requests.Load() != 2 {
 		t.Fatalf("max-age=86400 requests = %d, want a refetch after 1 hour", env2.requests.Load())
+	}
+}
+
+func TestCacheLimitClampedTo1000(t *testing.T) {
+	if got := newDocumentCache(5000); got.limit != 1000 {
+		t.Fatalf("limit = %d, want 1000", got.limit)
+	}
+	if got := newDocumentCache(0); got.limit != 1000 {
+		t.Fatalf("default limit = %d, want 1000", got.limit)
+	}
+	if got := newDocumentCache(10); got.limit != 10 {
+		t.Fatalf("limit = %d, want 10", got.limit)
+	}
+}
+
+func TestCacheControlNoStoreAndNoCacheAreNotCached(t *testing.T) {
+	for _, directive := range []string{"no-store", "no-cache", "max-age=600, no-store"} {
+		t.Run(directive, func(t *testing.T) {
+			env := startCIMDEnv(t)
+			id := env.docURL("/oauth.json")
+			env.handler.setBody(env.validDoc(id))
+			env.handler.mu.Lock()
+			env.handler.header.Set("Cache-Control", directive)
+			env.handler.maxAge = ""
+			env.handler.mu.Unlock()
+			res := env.resolverFor(Policy{
+				Mode: ModeAllowlist,
+				Allowlist: []AllowlistEntry{{
+					URL:          id,
+					RedirectURIs: []string{"https://client.example.com/cb"},
+				}},
+			})
+			if _, err := res.Resolve(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := res.Resolve(context.Background(), id); err != nil {
+				t.Fatal(err)
+			}
+			if env.requests.Load() != 2 {
+				t.Fatalf("requests = %d, want uncached refetch", env.requests.Load())
+			}
+			if res.cache.len() != 0 {
+				t.Fatalf("cache size = %d, want 0", res.cache.len())
+			}
+		})
 	}
 }
 
@@ -313,6 +401,36 @@ func TestCIMD07AllowlistRedirectMustBeListedForEntry(t *testing.T) {
 	ok := res.Authorize(context.Background(), id, "http://127.0.0.1:53124/callback")
 	if ok.ErrorPage {
 		t.Fatal("allowlisted loopback redirect URI was refused")
+	}
+}
+
+func TestAuthorizeRefusesEmptyRedirectURI(t *testing.T) {
+	env := startCIMDEnv(t)
+	id := env.docURL("/oauth.json")
+	env.handler.setBody(env.validDoc(id, "https://client.example.com/cb"))
+	res := env.resolverFor(Policy{
+		Mode: ModeAllowlist,
+		Allowlist: []AllowlistEntry{{
+			URL:          id,
+			RedirectURIs: []string{"https://client.example.com/cb"},
+		}},
+	})
+	got := res.Authorize(context.Background(), id, "")
+	if !got.ErrorPage || got.Status != http.StatusBadRequest || got.Location != "" {
+		t.Fatalf("empty redirect URI was accepted: %+v", got)
+	}
+}
+
+func TestEmptyCIMDModeRefused(t *testing.T) {
+	err := ValidatePolicy(Policy{Mode: "", ModeSet: true})
+	if err == nil {
+		t.Fatal("explicitly empty cimd.mode was accepted")
+	}
+	if !strings.Contains(err.Error(), "cimd.mode") {
+		t.Fatalf("err = %v, want cimd.mode", err)
+	}
+	if err := ValidatePolicy(Policy{}); err != nil {
+		t.Fatalf("absent cimd.mode was refused: %v", err)
 	}
 }
 
