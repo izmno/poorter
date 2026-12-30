@@ -1,0 +1,268 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestCheckConfigAcceptsStaticClients(t *testing.T) {
+	path := writeFile(t, "clients.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code != 0 {
+		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+	}
+	if strings.TrimSpace(got.stdout) != "config ok" {
+		t.Fatalf("stdout = %q, want config ok", got.stdout)
+	}
+}
+
+func TestCheckConfigAcceptsLoopbackHTTPRedirectURI(t *testing.T) {
+	path := writeFile(t, "loopback.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["http://127.0.0.1:8080/callback"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code != 0 {
+		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+	}
+	if strings.TrimSpace(got.stdout) != "config ok" {
+		t.Fatalf("stdout = %q, want config ok", got.stdout)
+	}
+}
+
+func TestCheckConfigRefusesDuplicateClientID(t *testing.T) {
+	path := writeFile(t, "dup.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback"]
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/other"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "web-app") {
+		t.Fatalf("stderr = %q, want duplicated client_id", got.stderr)
+	}
+}
+
+func TestCheckConfigRefusesNonLoopbackHTTPRedirectURI(t *testing.T) {
+	path := writeFile(t, "http-redirect.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["http://app.example.com/callback"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "web-app") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+	if !strings.Contains(got.stderr, "http://app.example.com/callback") {
+		t.Fatalf("stderr = %q, want redirect URI", got.stderr)
+	}
+}
+
+func TestCheckConfigRefusesRedirectURIFragment(t *testing.T) {
+	path := writeFile(t, "fragment.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback#x"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "web-app") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+	if !strings.Contains(got.stderr, "https://app.example.com/callback#x") {
+		t.Fatalf("stderr = %q, want redirect URI", got.stderr)
+	}
+}
+
+func TestCheckConfigRefusesClientWithoutRedirectURI(t *testing.T) {
+	path := writeFile(t, "no-redirect.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: []
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "web-app") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+}
+
+func TestCheckConfigRefusesConfidentialClientWithoutSecret(t *testing.T) {
+	path := writeFile(t, "confidential.yaml", clientsConfigYAML(`
+  - client_id: api
+    redirect_uris: ["https://api.example.com/callback"]
+    confidential: true
+    client_secret_env: API_SECRET
+`))
+	got := runBinUnset(t, []string{"API_SECRET"}, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "api") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+	if strings.Contains(got.stdout+got.stderr, "s3cr3t") {
+		t.Fatal("output contained a secret")
+	}
+
+	empty := runBinUnset(t, []string{"API_SECRET"}, []string{"POORTER_MASTER_KEY=master-value", "API_SECRET="}, "check-config", "--config", path)
+	if empty.code == 0 {
+		t.Fatal("expected non-zero exit for empty secret env")
+	}
+	if !strings.Contains(empty.stderr, "api") {
+		t.Fatalf("stderr = %q, want client name", empty.stderr)
+	}
+
+	missingRef := writeFile(t, "confidential-no-ref.yaml", clientsConfigYAML(`
+  - client_id: api
+    redirect_uris: ["https://api.example.com/callback"]
+    confidential: true
+`))
+	got = runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", missingRef)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit for missing secret reference")
+	}
+	if !strings.Contains(got.stderr, "api") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+}
+
+func TestCheckConfigAcceptsConfidentialClientWithSecret(t *testing.T) {
+	path := writeFile(t, "confidential-ok.yaml", clientsConfigYAML(`
+  - client_id: api
+    redirect_uris: ["https://api.example.com/callback"]
+    confidential: true
+    client_secret_env: API_SECRET
+`))
+	got := runBin(t, []string{
+		"POORTER_MASTER_KEY=master-value",
+		"API_SECRET=s3cr3t-value",
+	}, "check-config", "--config", path)
+	if got.code != 0 {
+		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+	}
+	if strings.Contains(got.stdout+got.stderr, "s3cr3t-value") {
+		t.Fatal("output contained the secret")
+	}
+}
+
+func TestCheckConfigWithoutClientsSectionStillValid(t *testing.T) {
+	path := writeFile(t, "no-clients.yaml", strings.TrimSpace(`
+issuer: https://auth.example.com
+keys:
+  master_key_env: POORTER_MASTER_KEY
+`)+"\n")
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code != 0 {
+		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+	}
+	if strings.TrimSpace(got.stdout) != "config ok" {
+		t.Fatalf("stdout = %q, want config ok", got.stdout)
+	}
+}
+
+func TestLoadConfigStaticClientLookupAndPreApproved(t *testing.T) {
+	path := writeFile(t, "lookup.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback"]
+`))
+	cfg, err := LoadConfig(path, func(name string) (string, bool) {
+		if name == "POORTER_MASTER_KEY" {
+			return "master-value", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := cfg.Registry.Lookup("web-app")
+	if !ok {
+		t.Fatal("web-app was not found")
+	}
+	if !got.PreApproved {
+		t.Fatal("static client was not pre-approved")
+	}
+	if _, ok := cfg.Registry.Lookup("Web-App"); ok {
+		t.Fatal("Web-App matched web-app")
+	}
+}
+
+func TestConfidentialSecretErrorDoesNotPrintSecret(t *testing.T) {
+	path := writeFile(t, "secret-error.yaml", clientsConfigYAML(`
+  - client_id: api
+    redirect_uris: ["https://api.example.com/callback"]
+    confidential: true
+    client_secret_env: API_SECRET
+`)+"cleints: []\n")
+	got := runBin(t, []string{
+		"POORTER_MASTER_KEY=master-value",
+		"API_SECRET=s3cr3t-value",
+	}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if strings.Contains(got.stdout+got.stderr, "s3cr3t-value") {
+		t.Fatal("combined output contained the secret")
+	}
+}
+
+func TestLiteralClientSecretRefusedWithoutPrintingValue(t *testing.T) {
+	path := writeFile(t, "literal-client-secret.yaml", clientsConfigYAML(`
+  - client_id: api
+    redirect_uris: ["https://api.example.com/callback"]
+    confidential: true
+    client_secret_env: SuperSecretValue
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if strings.Contains(got.stdout+got.stderr, "SuperSecretValue") {
+		t.Fatal("output contained the configured secret-reference value")
+	}
+}
+
+func runBinUnset(t *testing.T, unset []string, env []string, args ...string) cmdResult {
+	t.Helper()
+	cmd := exec.Command(poorterBin, args...)
+	base := os.Environ()
+	for _, key := range unset {
+		base = unsetEnv(base, key)
+	}
+	cmd.Env = append(base, env...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else {
+			t.Fatalf("run %v: %v", args, err)
+		}
+	}
+	return cmdResult{stdout: stdout.String(), stderr: stderr.String(), code: code}
+}
+
+func clientsConfigYAML(clientsBlock string) string {
+	return strings.TrimSpace(`
+issuer: https://auth.example.com
+clients:`+clientsBlock+`
+keys:
+  master_key_env: POORTER_MASTER_KEY
+`) + "\n"
+}

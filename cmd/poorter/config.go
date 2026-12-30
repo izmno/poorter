@@ -3,12 +3,12 @@ package main
 import (
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/izmno/poorter/internal/clients"
 	"gopkg.in/yaml.v3"
 )
 
@@ -28,6 +28,7 @@ const (
 	kindSecret
 	kindEnum
 	kindHTTPSURL
+	kindBool
 )
 
 type fieldSpec struct {
@@ -37,12 +38,8 @@ type fieldSpec struct {
 	fields   map[string]fieldSpec
 }
 
-type Client struct {
-	ID           string
-	RedirectURIs []string
-	SecretEnv    string
-	Secret       string
-}
+// Client is a static client from the config file.
+type Client = clients.Client
 
 type Connector struct {
 	Name            string
@@ -70,6 +67,7 @@ type Config struct {
 	Issuer     string
 	Listen     string
 	Clients    []Client
+	Registry   *clients.Registry
 	Connectors []Connector
 	Store      Store
 	Keys       Keys
@@ -92,8 +90,9 @@ func configErrorf(file, format string, args ...any) *configError {
 }
 
 var clientFields = map[string]fieldSpec{
-	"client_id":         {kind: kindString},
+	"client_id":         {kind: kindString, required: true},
 	"redirect_uris":     {kind: kindStringList},
+	"confidential":      {kind: kindBool},
 	"client_secret_env": {kind: kindSecret},
 }
 
@@ -182,10 +181,41 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 		return nil, err
 	}
 	cfg := buildConfig(values)
+	if err := validateClients(path, cfg); err != nil {
+		return nil, err
+	}
 	if err := resolveSecrets(path, cfg, lookup); err != nil {
 		return nil, err
 	}
+	if err := clients.CheckConfidentialSecrets(cfg.Clients); err != nil {
+		return nil, configErrorf(path, "%s", err.Error())
+	}
+	reg, err := clients.NewRegistry(cfg.Clients)
+	if err != nil {
+		return nil, configErrorf(path, "%s", err.Error())
+	}
+	cfg.Registry = reg
+	cfg.Clients = registryClients(reg, cfg.Clients)
 	return cfg, nil
+}
+
+func registryClients(reg *clients.Registry, list []Client) []Client {
+	out := make([]Client, 0, len(list))
+	for _, c := range list {
+		got, ok := reg.Lookup(c.ID)
+		if !ok {
+			continue
+		}
+		out = append(out, got)
+	}
+	return out
+}
+
+func validateClients(file string, cfg *Config) error {
+	if err := clients.ValidateStatic(cfg.Clients); err != nil {
+		return configErrorf(file, "%s", err.Error())
+	}
+	return nil
 }
 
 func decodeRoot(path string, data []byte) (*yaml.Node, error) {
@@ -307,6 +337,12 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 			return nil, err
 		}
 		return s, nil
+	case kindBool:
+		b, err := scalarBool(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		return b, nil
 	case kindSecret:
 		s, err := scalarString(file, path, node)
 		if err != nil {
@@ -366,6 +402,21 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 	}
 }
 
+func scalarBool(file, path string, node *yaml.Node) (bool, error) {
+	node = derefAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!bool" {
+		return false, configErrorf(file, "invalid type for key %q: expected bool", path)
+	}
+	switch node.Value {
+	case "true", "True", "TRUE":
+		return true, nil
+	case "false", "False", "FALSE":
+		return false, nil
+	default:
+		return false, configErrorf(file, "invalid type for key %q: expected bool", path)
+	}
+}
+
 func scalarString(file, path string, node *yaml.Node) (string, error) {
 	node = derefAlias(node)
 	if node == nil || node.Kind != yaml.ScalarNode {
@@ -417,6 +468,9 @@ func buildConfig(values map[string]any) *Config {
 			if v, ok := item["redirect_uris"].([]string); ok {
 				c.RedirectURIs = v
 			}
+			if v, ok := item["confidential"].(bool); ok {
+				c.Confidential = v
+			}
 			if v, ok := item["client_secret_env"].(string); ok {
 				c.SecretEnv = v
 			}
@@ -467,6 +521,9 @@ func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
 		}
 		secret, err := readSecret(file, fmt.Sprintf("clients[%d].client_secret_env", i), cfg.Clients[i].SecretEnv, lookup)
 		if err != nil {
+			if cfg.Clients[i].Confidential {
+				return configErrorf(file, "confidential client %q secret environment variable is unset or empty", cfg.Clients[i].ID)
+			}
 			return err
 		}
 		cfg.Clients[i].Secret = secret
@@ -512,11 +569,11 @@ func validEnvName(name string) bool {
 }
 
 func validateHTTPSURL(file, path, value string) error {
-	u, err := url.Parse(value)
-	if err != nil || !u.IsAbs() || u.Scheme != "https" || u.Host == "" {
+	u, ok := clients.ParseAbsoluteURL(value)
+	if !ok || u.Scheme != "https" {
 		return configErrorf(file, "invalid value for key %q", path)
 	}
-	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(value, "#") {
+	if u.RawQuery != "" || u.ForceQuery {
 		return configErrorf(file, "invalid value for key %q", path)
 	}
 	return nil
