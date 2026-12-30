@@ -133,9 +133,12 @@ func runKeysSuite(t *testing.T, driver, dsn string) {
 	}
 
 	activeBefore := stored[0]
-	nextKID, nextAlg, err := Rotate(ctx, st, master, "rs256")
+	nextKID, nextAlg, promoted, err := Rotate(ctx, st, master, "rs256")
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
+	}
+	if promoted {
+		t.Fatal("first rotate promoted a key")
 	}
 	if nextAlg != AlgRS256 || nextKID == kid {
 		t.Fatalf("rotate created %s (%s)", nextKID, nextAlg)
@@ -248,7 +251,7 @@ func TestWrongMasterKeyFailsRotateWithoutLeaking(t *testing.T) {
 			if _, _, err := Generate(ctx, st, masterA, "rs256"); err != nil {
 				t.Fatal(err)
 			}
-			_, _, err := Rotate(ctx, st, masterB, "rs256")
+			_, _, _, err := Rotate(ctx, st, masterB, "rs256")
 			if err != ErrDecrypt {
 				t.Fatalf("rotate err = %v, want decrypt failure", err)
 			}
@@ -263,6 +266,135 @@ func TestWrongMasterKeyFailsRotateWithoutLeaking(t *testing.T) {
 				t.Fatalf("wrong master key stored a key, count = %d", count)
 			}
 		})
+	}
+}
+
+func TestRotateTwicePromotesAndRetires(t *testing.T) {
+	for _, tc := range suiteDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			ctx := context.Background()
+			st := openMigrated(t, tc.driver, tc.dsn)
+			master := mustMasterKey(t, 0x71)
+			defer Zero(master)
+			oldKID, _, err := Generate(ctx, st, master, "rs256")
+			if err != nil {
+				t.Fatal(err)
+			}
+			nextKID, _, promoted, err := Rotate(ctx, st, master, "rs256")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if promoted {
+				t.Fatal("first rotate promoted")
+			}
+			activated, _, promoted, err := Rotate(ctx, st, master, "rs256")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !promoted || activated != nextKID {
+				t.Fatalf("second rotate promoted=%v kid=%s", promoted, activated)
+			}
+			records, err := st.ListPublishedKeyRecords(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var signing, retired int
+			for _, record := range records {
+				if record.Signing {
+					signing++
+					if record.Kid != nextKID {
+						t.Fatalf("signing kid = %s, want %s", record.Kid, nextKID)
+					}
+				}
+				if record.Kid == oldKID {
+					if record.RetiredAt.IsZero() {
+						t.Fatal("old key has no retirement time")
+					}
+					retired++
+				}
+			}
+			if signing != 1 || retired != 1 {
+				t.Fatalf("signing=%d retired=%d", signing, retired)
+			}
+		})
+	}
+}
+
+func TestConcurrentRotateKeepsOneSigningAndOneNext(t *testing.T) {
+	for _, tc := range suiteDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			ctx := context.Background()
+			st := openMigrated(t, tc.driver, tc.dsn)
+			master := mustMasterKey(t, 0x72)
+			defer Zero(master)
+			if _, _, err := Generate(ctx, st, master, "rs256"); err != nil {
+				t.Fatal(err)
+			}
+
+			var wg sync.WaitGroup
+			errs := make(chan error, 2)
+			for i := 0; i < 2; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					db, err := store.Open(ctx, tc.driver, tc.dsn)
+					if err != nil {
+						errs <- err
+						return
+					}
+					defer func() { _ = db.Close() }()
+					_, _, _, err = Rotate(ctx, db, master, "rs256")
+					errs <- err
+				}()
+			}
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Fatalf("concurrent rotate: %v", err)
+				}
+			}
+			records, err := st.ListPublishedKeyRecords(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signing, next := 0, 0
+			for _, record := range records {
+				if record.Signing {
+					signing++
+					continue
+				}
+				if record.RetiredAt.IsZero() {
+					next++
+				}
+			}
+			if signing != 1 {
+				t.Fatalf("signing keys = %d, want 1", signing)
+			}
+			if next > 1 {
+				t.Fatalf("next keys = %d, want at most 1", next)
+			}
+		})
+	}
+}
+
+func TestDeactivateWithoutRetirementIsRefused(t *testing.T) {
+	st := openMigrated(t, store.DriverSQLite, filepath.Join(t.TempDir(), "deactivate.db"))
+	master := mustMasterKey(t, 0x73)
+	defer Zero(master)
+	kid, _, err := Generate(context.Background(), st, master, "rs256")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeactivateSigningKey(context.Background(), kid, time.Time{}); err == nil {
+		t.Fatal("deactivate without retirement succeeded")
+	}
+	stored, err := st.ListSigningKeys(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || !stored[0].Signing {
+		t.Fatal("signing key was deactivated without retirement")
 	}
 }
 

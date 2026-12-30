@@ -217,6 +217,49 @@ func TestKeysRotateCreatesNextKey(t *testing.T) {
 			if active.Kid != before[0].Kid || active.PrivateKey != before[0].PrivateKey {
 				t.Fatal("active key changed")
 			}
+			if !strings.Contains(got.stdout, "created next signing key") {
+				t.Fatalf("stdout = %q, want created next signing key", got.stdout)
+			}
+
+			second := runBin(t, keysEnv(tc.dsn, testMasterKeyHex), "keys", "rotate", "--config", cfg)
+			if second.code != 0 {
+				t.Fatalf("second rotate exit %d, stderr %q", second.code, second.stderr)
+			}
+			assertCLIOutputHasNoKeyMaterial(t, second, testMasterKeyHex)
+			if !strings.Contains(second.stdout, "activated signing key") {
+				t.Fatalf("stdout = %q, want activated signing key", second.stdout)
+			}
+			promoted := listCLISigningKeys(t, tc.driver, tc.dsn)
+			var signing store.SigningKey
+			signingCount := 0
+			for _, key := range promoted {
+				if key.Signing {
+					signing = key
+					signingCount++
+				}
+			}
+			if signingCount != 1 {
+				t.Fatalf("signing keys = %d, want 1", signingCount)
+			}
+			if signing.Kid == before[0].Kid {
+				t.Fatal("second rotate left the old key signing")
+			}
+			records, err := listCLIPublishedKeys(t, tc.driver, tc.dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retired := false
+			for _, record := range records {
+				if record.Kid == before[0].Kid {
+					if record.RetiredAt.IsZero() {
+						t.Fatal("retired key has no retirement time")
+					}
+					retired = true
+				}
+			}
+			if !retired {
+				t.Fatal("old key missing after second rotate")
+			}
 		})
 	}
 }
@@ -353,6 +396,16 @@ func listCLISigningKeys(t *testing.T, driver, dsn string) []store.SigningKey {
 		t.Fatal(err)
 	}
 	return got
+}
+
+func listCLIPublishedKeys(t *testing.T, driver, dsn string) ([]store.PublishedKeyRecord, error) {
+	t.Helper()
+	st, err := store.Open(t.Context(), driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = st.Close() }()
+	return st.ListPublishedKeyRecords(t.Context())
 }
 
 func assertCLIOutputHasNoKeyMaterial(t *testing.T, got cmdResult, master string) {

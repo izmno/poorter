@@ -26,6 +26,15 @@ cimd:
     - "*.example.com"
 ```
 
+## Signing keys
+
+`poorter keys generate` creates the first signing key. `poorter keys rotate` is a two-step command:
+
+1. When no next key exists, rotate creates a next key. The next key is published in `/jwks` and is not used for signing. The current signing key stays active.
+2. When a next key already exists, rotate promotes that key to the signing key and retires the previous signing key. The retirement time is recorded in the same transaction.
+
+A retired public key stays in `/jwks` for 10 minutes, the longest lifetime of a token that key signed, and then drops out. Concurrent rotate commands are locked so the database never stores two signing keys or two next keys. The command prints only the key id and algorithm.
+
 ## Store
 
 ```yaml

@@ -82,6 +82,11 @@ func (s *SQLStore) migrate(ctx context.Context, migrations []Migration) (int, er
 	return count, nil
 }
 
+// ShippedMigrations returns the migrations embedded for driver.
+func ShippedMigrations(driver string) ([]Migration, error) {
+	return shippedMigrations(driver)
+}
+
 func shippedMigrations(driver string) ([]Migration, error) {
 	dir := path.Join("migrations", driver)
 	entries, err := fs.ReadDir(migrationFS, dir)
