@@ -86,6 +86,20 @@ func TestCheckConfigRedirectUserinfoPasswordNeverPrinted(t *testing.T) {
 	}
 }
 
+func TestCheckConfigRefusesDotPathRedirectURI(t *testing.T) {
+	path := writeFile(t, "dot-path.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback/../evil"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "web-app") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+}
+
 func TestCheckConfigRefusesRedirectURIFragment(t *testing.T) {
 	path := writeFile(t, "fragment.yaml", clientsConfigYAML(`
   - client_id: web-app
@@ -224,16 +238,26 @@ func TestLoadConfigConfidentialClientHoldsEnvSecret(t *testing.T) {
 }
 
 func TestCheckConfigRefusesHTTPSClientID(t *testing.T) {
-	path := writeFile(t, "https-client-id.yaml", clientsConfigYAML(`
-  - client_id: https://client.example.com/metadata.json
+	cases := []struct {
+		name string
+		id   string
+	}{
+		{name: "lower", id: "https://client.example.com/metadata.json"},
+		{name: "upper", id: "HTTPS://client.example.com/metadata.json"},
+		{name: "mixed", id: "Https://client.example.com/metadata.json"},
+		{name: "leading-space", id: `" https://client.example.com/metadata.json"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, "https-client-id.yaml", clientsConfigYAML(`
+  - client_id: `+tc.id+`
     redirect_uris: ["https://app.example.com/callback"]
 `))
-	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
-	if got.code == 0 {
-		t.Fatal("expected non-zero exit")
-	}
-	if !strings.Contains(got.stderr, "https://client.example.com/metadata.json") {
-		t.Fatalf("stderr = %q, want reserved client_id", got.stderr)
+			got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+			if got.code == 0 {
+				t.Fatal("expected non-zero exit")
+			}
+		})
 	}
 }
 

@@ -48,6 +48,9 @@ func NewRegistry(list []Client) (*Registry, error) {
 	if err := ValidateStatic(list); err != nil {
 		return nil, err
 	}
+	if err := CheckConfidentialSecrets(list); err != nil {
+		return nil, err
+	}
 	reg := &Registry{byID: make(map[string]Client, len(list))}
 	for _, c := range list {
 		reg.byID[c.ID] = cloneClient(c)
@@ -75,7 +78,10 @@ func ValidateStatic(list []Client) error {
 		if strings.TrimSpace(c.ID) == "" {
 			return clientErrorf("clients[%d] is missing client_id", i)
 		}
-		if strings.HasPrefix(c.ID, "https://") {
+		if c.ID != strings.TrimSpace(c.ID) {
+			return clientErrorf("client_id %q has leading or trailing whitespace", c.ID)
+		}
+		if reservedHTTPSClientID(c.ID) {
 			return clientErrorf("client_id %q is reserved for client metadata document resolution", c.ID)
 		}
 		if _, dup := seen[c.ID]; dup {
@@ -175,6 +181,9 @@ func ValidateRedirectURI(raw string) error {
 	if err := validateRedirectPort(u); err != nil {
 		return err
 	}
+	if hasDotPathSegment(u) {
+		return clientErrorf("redirect URI must not contain . or .. path segments")
+	}
 	switch u.Scheme {
 	case "https":
 		return nil
@@ -186,6 +195,32 @@ func ValidateRedirectURI(raw string) error {
 	default:
 		return clientErrorf("redirect URI must use https or loopback http")
 	}
+}
+
+func reservedHTTPSClientID(id string) bool {
+	u, err := url.Parse(strings.TrimSpace(id))
+	if err != nil || !u.IsAbs() {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https")
+}
+
+func hasDotPathSegment(u *url.URL) bool {
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			decoded = seg
+		}
+		if decoded == "." || decoded == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func validateRedirectPort(u *url.URL) error {

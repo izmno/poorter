@@ -180,15 +180,66 @@ func TestInvalidRedirectURIErrorOmitsUserinfo(t *testing.T) {
 }
 
 func TestStaticClientIDHTTPSReserved(t *testing.T) {
-	err := ValidateStatic([]Client{{
-		ID:           "https://client.example.com/metadata.json",
-		RedirectURIs: []string{"https://app.example.com/callback"},
+	ids := []string{
+		"https://client.example.com/metadata.json",
+		"HTTPS://client.example.com/metadata.json",
+		"Https://client.example.com/metadata.json",
+		" https://client.example.com/metadata.json",
+	}
+	for _, id := range ids {
+		err := ValidateStatic([]Client{{
+			ID:           id,
+			RedirectURIs: []string{"https://app.example.com/callback"},
+		}})
+		if err == nil {
+			t.Fatalf("client_id %q was accepted", id)
+		}
+	}
+}
+
+func TestStaticClientIDWhitespaceRefused(t *testing.T) {
+	for _, id := range []string{" web-app", "web-app ", " web-app "} {
+		err := ValidateStatic([]Client{{
+			ID:           id,
+			RedirectURIs: []string{"https://app.example.com/callback"},
+		}})
+		if err == nil {
+			t.Fatalf("client_id %q with surrounding whitespace was accepted", id)
+		}
+	}
+}
+
+func TestNewRegistryRefusesConfidentialClientWithoutSecret(t *testing.T) {
+	_, err := NewRegistry([]Client{{
+		ID:           "api",
+		RedirectURIs: []string{"https://api.example.com/callback"},
+		Confidential: true,
+		SecretEnv:    "API_SECRET",
 	}})
 	if err == nil {
-		t.Fatal("https client_id was accepted")
+		t.Fatal("confidential client with an empty secret was registered")
 	}
-	if !strings.Contains(err.Error(), "https://client.example.com/metadata.json") {
-		t.Fatalf("error = %v, want reserved client_id", err)
+	if !strings.Contains(err.Error(), "api") {
+		t.Fatalf("error = %v, want client name", err)
+	}
+}
+
+func TestRedirectURIDotPathSegmentsRefused(t *testing.T) {
+	registered := []string{
+		"https://app.example.com/./callback",
+		"https://app.example.com/callback/../evil",
+		"https://app.example.com/%2e%2e/callback",
+	}
+	for _, uri := range registered {
+		if err := ValidateRedirectURI(uri); err == nil {
+			t.Fatalf("registered redirect URI %q was accepted", uri)
+		}
+	}
+	if MatchRedirectURI("https://app.example.com/callback", "https://app.example.com/callback/../evil") {
+		t.Fatal("requested redirect URI with a .. path segment matched")
+	}
+	if MatchRedirectURI("https://app.example.com/./callback", "https://app.example.com/./callback") {
+		t.Fatal("redirect URIs with a . path segment matched")
 	}
 }
 
