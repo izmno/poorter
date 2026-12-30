@@ -73,6 +73,25 @@ type SignInResult struct {
 // serve until consent lands.
 type SignInFunc func(ctx context.Context, r *http.Request) (SignInResult, error)
 
+// PendingAuthorization is a validated authorization request waiting for
+// upstream sign-in to finish.
+type PendingAuthorization struct {
+	ClientID      string
+	RedirectURI   string
+	ClientState   string
+	HasState      bool
+	CodeChallenge string
+	Resources     []string
+	Scope         string
+	Nonce         string
+	Client        clients.Client
+}
+
+// BeginSignInFunc starts upstream sign-in after /authorize validation.
+// It must write the response. A nil function leaves the SignIn hook in
+// charge of completing the request.
+type BeginSignInFunc func(w http.ResponseWriter, r *http.Request, pending PendingAuthorization)
+
 // AllowResourceFunc reports whether a syntactically valid resource URI is
 // allowed. A nil function means syntactic checks only.
 type AllowResourceFunc func(resource string) bool
@@ -83,6 +102,7 @@ type Options struct {
 	Clients       ClientResolver
 	Codes         CodeStore
 	SignIn        SignInFunc
+	BeginSignIn   BeginSignInFunc
 	AllowResource AllowResourceFunc
 	Now           func() time.Time
 	RandRead      func([]byte) (int, error)
@@ -94,6 +114,7 @@ type Handler struct {
 	clients       ClientResolver
 	codes         CodeStore
 	signIn        SignInFunc
+	beginSignIn   BeginSignInFunc
 	allowResource AllowResourceFunc
 	now           func() time.Time
 	randRead      func([]byte) (int, error)
@@ -115,6 +136,7 @@ func New(opts Options) *Handler {
 		clients:       opts.Clients,
 		codes:         opts.Codes,
 		signIn:        opts.SignIn,
+		beginSignIn:   opts.BeginSignIn,
 		allowResource: opts.AllowResource,
 		now:           now,
 		randRead:      randRead,
@@ -221,6 +243,21 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pending := PendingAuthorization{
+		ClientID:      resolved.Client.ID,
+		RedirectURI:   safeRedirect,
+		ClientState:   state,
+		HasState:      hasState,
+		CodeChallenge: challenge,
+		Resources:     resources,
+		Scope:         scope,
+		Nonce:         nonce,
+		Client:        resolved.Client,
+	}
+	if h.beginSignIn != nil {
+		h.beginSignIn(w, r, pending)
+		return
+	}
 	if h.signIn == nil {
 		writeErrorPage(w)
 		return
@@ -231,12 +268,36 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject)
+	h.CompleteAuthorization(w, r, pending, result.Subject)
+}
+
+// CompleteAuthorization issues a Poorter authorization code for a pending
+// request and redirects to the client. Code issuance currently has no
+// consent gate.
+func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string) {
+	setAuthorizeHeaders(w)
+	if strings.TrimSpace(subject) == "" {
+		writeErrorPage(w)
+		return
+	}
+	client := pending.Client
+	if client.ID == "" {
+		client.ID = pending.ClientID
+	}
+	resolved := clients.AuthorizeResult{Client: client, RedirectURI: pending.RedirectURI}
+	code, err := h.issueCode(r.Context(), resolved, pending.CodeChallenge, pending.Resources, pending.Scope, pending.Nonce, subject)
 	if err != nil {
 		writeErrorPage(w)
 		return
 	}
-	h.redirectSuccess(w, safeRedirect, code, state, hasState)
+	h.redirectSuccess(w, pending.RedirectURI, code, pending.ClientState, pending.HasState)
+}
+
+// RedirectAuthorizationError ends a pending authorization with an error
+// redirect to the client's validated redirect URI.
+func (h *Handler) RedirectAuthorizationError(w http.ResponseWriter, pending PendingAuthorization, code, description string) {
+	setAuthorizeHeaders(w)
+	h.redirectError(w, pending.RedirectURI, code, description, pending.ClientState, pending.HasState)
 }
 
 func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string) (string, error) {

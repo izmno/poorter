@@ -147,6 +147,16 @@ func CheckURL(rawURL string) error {
 // Fetch retrieves rawURL. It returns the body and headers only for a
 // 200 response that arrives within the size and time limits.
 func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
+	return c.do(ctx, http.MethodGet, rawURL, nil, "")
+}
+
+// PostForm sends an HTTPS POST with an application/x-www-form-urlencoded
+// body. It applies the same URL, SSRF, size, and time limits as Fetch.
+func (c *Client) PostForm(ctx context.Context, rawURL, formBody string) (Result, error) {
+	return c.do(ctx, http.MethodPost, rawURL, strings.NewReader(formBody), "application/x-www-form-urlencoded")
+}
+
+func (c *Client) do(ctx context.Context, method, rawURL string, bodyReader io.Reader, contentType string) (Result, error) {
 	if !isLocalUrl(rawURL) {
 		return Result{}, fmt.Errorf("%w: invalid", ErrInvalidURL)
 	}
@@ -176,11 +186,14 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, safeURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, safeURL, bodyReader)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrInvalidURL, err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
 
 	client := c.httpClient()
 	resp, err := client.Do(req)

@@ -2,6 +2,23 @@
 
 Poorter reads one YAML config file. Secrets are never written in that file. Each secret is the name of an environment variable.
 
+## Connectors
+
+```yaml
+connectors:
+  - name: corp
+    type: oidc
+    issuer: https://idp.example.com
+    client_id: poorter
+    client_secret_env: POORTER_CONNECTOR_CORP_SECRET
+    scopes:
+      - openid
+      - profile
+      - email
+```
+
+Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. The client secret is read from the named environment variable and is never written in the config file.
+
 ## Client ID Metadata Documents
 
 ```yaml

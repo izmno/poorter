@@ -500,6 +500,7 @@ clients:
       - https://app.example.com/callback
 connectors:
   - name: oidc
+    type: oidc
     issuer: https://idp.example.com
     client_id: poorter
     client_secret_env: POORTER_TEST_SECRET
