@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -74,6 +75,9 @@ func ValidateStatic(list []Client) error {
 		if strings.TrimSpace(c.ID) == "" {
 			return clientErrorf("clients[%d] is missing client_id", i)
 		}
+		if strings.HasPrefix(c.ID, "https://") {
+			return clientErrorf("client_id %q is reserved for client metadata document resolution", c.ID)
+		}
 		if _, dup := seen[c.ID]; dup {
 			return clientErrorf("duplicate client_id %q", c.ID)
 		}
@@ -83,7 +87,7 @@ func ValidateStatic(list []Client) error {
 		}
 		for _, uri := range c.RedirectURIs {
 			if err := ValidateRedirectURI(uri); err != nil {
-				return clientErrorf("client %q has invalid redirect URI %q", c.ID, uri)
+				return invalidRedirectError(c.ID, uri, err)
 			}
 		}
 		if c.Confidential && c.SecretEnv == "" {
@@ -91,6 +95,28 @@ func ValidateStatic(list []Client) error {
 		}
 	}
 	return nil
+}
+
+func invalidRedirectError(clientID, uri string, err error) error {
+	if redirectURIHasUserinfo(uri) {
+		return clientErrorf("client %q has invalid redirect URI: %s", clientID, err.Error())
+	}
+	return clientErrorf("client %q has invalid redirect URI %q: %s", clientID, uri, err.Error())
+}
+
+func redirectURIHasUserinfo(raw string) bool {
+	u, err := url.Parse(raw)
+	if err == nil && u.User != nil {
+		return true
+	}
+	rest := raw
+	if i := strings.Index(raw, "://"); i >= 0 {
+		rest = raw[i+3:]
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.Contains(rest, "@")
 }
 
 // CheckConfidentialSecrets reports a confidential client whose secret is
@@ -105,7 +131,7 @@ func CheckConfidentialSecrets(list []Client) error {
 			return clientErrorf("confidential client %q has no secret reference", c.ID)
 		}
 		if c.Secret == "" {
-			return clientErrorf("confidential client %q secret environment variable is unset or empty", c.ID)
+			return clientErrorf("confidential client %q secret environment variable %q is unset or empty", c.ID, c.SecretEnv)
 		}
 	}
 	return nil
@@ -128,21 +154,56 @@ func ParseAbsoluteURL(value string) (*url.URL, bool) {
 }
 
 // ValidateRedirectURI accepts an absolute https URI, or an http URI whose
-// host is a loopback name. Fragments are refused.
+// host is a loopback name. Fragments, userinfo, and invalid ports are refused.
 func ValidateRedirectURI(raw string) error {
-	u, ok := ParseAbsoluteURL(raw)
-	if !ok {
-		return clientErrorf("invalid redirect URI")
+	if raw == "" {
+		return clientErrorf("redirect URI is invalid")
+	}
+	if strings.Contains(raw, "#") {
+		return clientErrorf("redirect URI must not contain a fragment")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" || u.Opaque != "" {
+		return clientErrorf("redirect URI is invalid")
+	}
+	if u.User != nil {
+		return clientErrorf("redirect URI must not contain userinfo")
+	}
+	if u.Fragment != "" {
+		return clientErrorf("redirect URI must not contain a fragment")
+	}
+	if err := validateRedirectPort(u); err != nil {
+		return err
 	}
 	switch u.Scheme {
 	case "https":
 		return nil
 	case "http":
-		if IsLoopbackHost(u.Hostname()) {
+		if isLoopbackHTTPURL(u) {
 			return nil
 		}
+		return clientErrorf("http redirect URI host must be a loopback address")
+	default:
+		return clientErrorf("redirect URI must use https or loopback http")
 	}
-	return clientErrorf("invalid redirect URI")
+}
+
+func validateRedirectPort(u *url.URL) error {
+	if strings.HasSuffix(u.Host, ":") {
+		return clientErrorf("redirect URI has an empty port")
+	}
+	port := u.Port()
+	if port == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return clientErrorf("redirect URI port is invalid")
+	}
+	if n < 1 || n > 65535 {
+		return clientErrorf("redirect URI port is out of range")
+	}
+	return nil
 }
 
 // IsLoopbackHost reports whether host is localhost, 127.0.0.1 or ::1.
@@ -155,11 +216,49 @@ func IsLoopbackHost(host string) bool {
 	}
 }
 
+func isLoopbackHTTPURL(u *url.URL) bool {
+	if u.Scheme != "http" || !IsLoopbackHost(u.Hostname()) {
+		return false
+	}
+	return loopbackHostKey(u) != ""
+}
+
+func loopbackHostKey(u *url.URL) string {
+	host := u.Host
+	if h, _, err := net.SplitHostPort(u.Host); err == nil {
+		host = h
+		if strings.Contains(h, ":") {
+			host = "[" + h + "]"
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		host = strings.TrimSuffix(u.Host, ":")
+	}
+	switch u.Hostname() {
+	case "localhost":
+		if host == "localhost" {
+			return host
+		}
+	case "127.0.0.1":
+		if host == "127.0.0.1" {
+			return host
+		}
+	case "::1":
+		if host == "[::1]" {
+			return host
+		}
+	}
+	return ""
+}
+
 // MatchRedirectURI reports whether requested is allowed for registered.
-// Matching is exact, except that the port of an http loopback URI is ignored.
+// Both URIs must be valid. Matching is exact, except that the port of an
+// http loopback URI is ignored.
 func MatchRedirectURI(registered, requested string) bool {
+	if ValidateRedirectURI(registered) != nil || ValidateRedirectURI(requested) != nil {
+		return false
+	}
 	if registered == requested {
-		return registered != "" && !strings.Contains(requested, "#")
+		return true
 	}
 	return loopbackHTTPEqualIgnoringPort(registered, requested)
 }
@@ -202,45 +301,28 @@ func cloneClient(c Client) Client {
 }
 
 func loopbackHTTPEqualIgnoringPort(registered, requested string) bool {
-	regHost, regRest, ok := splitLoopbackHTTP(registered)
-	if !ok {
+	ru, err := url.Parse(registered)
+	if err != nil {
 		return false
 	}
-	reqHost, reqRest, ok := splitLoopbackHTTP(requested)
-	if !ok {
+	qu, err := url.Parse(requested)
+	if err != nil {
 		return false
 	}
-	return regHost == reqHost && regRest == reqRest
-}
-
-func splitLoopbackHTTP(raw string) (host, rest string, ok bool) {
-	if !strings.HasPrefix(raw, "http://") || strings.Contains(raw, "#") {
-		return "", "", false
+	if !isLoopbackHTTPURL(ru) || !isLoopbackHTTPURL(qu) {
+		return false
 	}
-	remainder := raw[len("http://"):]
-	if remainder == "" || strings.Contains(remainder, "@") {
-		return "", "", false
+	if ru.Scheme != qu.Scheme {
+		return false
 	}
-	hostport := remainder
-	suffix := ""
-	if i := strings.IndexAny(remainder, "/?"); i >= 0 {
-		hostport = remainder[:i]
-		suffix = remainder[i:]
+	if loopbackHostKey(ru) != loopbackHostKey(qu) {
+		return false
 	}
-	if hostport == "" {
-		return "", "", false
+	if ru.EscapedPath() != qu.EscapedPath() {
+		return false
 	}
-	host = hostport
-	if h, port, err := net.SplitHostPort(hostport); err == nil {
-		if port == "" {
-			return "", "", false
-		}
-		host = h
-	} else if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
-		host = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+	if ru.RawQuery != qu.RawQuery || ru.ForceQuery != qu.ForceQuery {
+		return false
 	}
-	if !IsLoopbackHost(host) {
-		return "", "", false
-	}
-	return host, suffix, true
+	return true
 }

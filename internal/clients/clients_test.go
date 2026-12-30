@@ -160,6 +160,93 @@ func TestHTTPSLoopbackPortIsNotIgnored(t *testing.T) {
 	}
 }
 
+func TestInvalidRedirectURIErrorOmitsUserinfo(t *testing.T) {
+	err := ValidateStatic([]Client{{
+		ID:           "web-app",
+		RedirectURIs: []string{"https://user:pass@app.example.com/callback"},
+	}})
+	if err == nil {
+		t.Fatal("redirect URI with userinfo was accepted")
+	}
+	if !strings.Contains(err.Error(), "web-app") {
+		t.Fatalf("error = %v, want client name", err)
+	}
+	if !strings.Contains(err.Error(), "userinfo") {
+		t.Fatalf("error = %v, want userinfo reason", err)
+	}
+	if strings.Contains(err.Error(), "pass") || strings.Contains(err.Error(), "user:pass") {
+		t.Fatal("error contained redirect URI userinfo")
+	}
+}
+
+func TestStaticClientIDHTTPSReserved(t *testing.T) {
+	err := ValidateStatic([]Client{{
+		ID:           "https://client.example.com/metadata.json",
+		RedirectURIs: []string{"https://app.example.com/callback"},
+	}})
+	if err == nil {
+		t.Fatal("https client_id was accepted")
+	}
+	if !strings.Contains(err.Error(), "https://client.example.com/metadata.json") {
+		t.Fatalf("error = %v, want reserved client_id", err)
+	}
+}
+
+func TestMatchRedirectURIRequiresValidURIs(t *testing.T) {
+	if MatchRedirectURI("not-a-uri", "not-a-uri") {
+		t.Fatal("invalid redirect URIs matched")
+	}
+	if MatchRedirectURI("https://app.example.com/callback#x", "https://app.example.com/callback#x") {
+		t.Fatal("redirect URIs with fragments matched")
+	}
+}
+
+func TestEmptyRedirectPortRefused(t *testing.T) {
+	if err := ValidateRedirectURI("http://127.0.0.1:/callback"); err == nil {
+		t.Fatal("redirect URI with an empty port was accepted")
+	}
+	if err := ValidateRedirectURI("http://[::1]:/callback"); err == nil {
+		t.Fatal("IPv6 redirect URI with an empty port was accepted")
+	}
+}
+
+func TestLoopbackRedirectMatchingExactExceptPort(t *testing.T) {
+	c := Client{
+		ID:           "native",
+		RedirectURIs: []string{"http://[::1]/callback"},
+	}
+	if !c.AllowsRedirectURI("http://[::1]:53124/callback") {
+		t.Fatal("bracketed IPv6 loopback URI with a different port was refused")
+	}
+	if c.AllowsRedirectURI("http://::1/callback") {
+		t.Fatal("unbracketed IPv6 loopback URI was accepted")
+	}
+	if c.AllowsRedirectURI("http://[::1]:53124/other") {
+		t.Fatal("loopback URI with a different path was accepted")
+	}
+
+	withQuery := Client{
+		ID:           "native",
+		RedirectURIs: []string{"http://127.0.0.1/callback?x=a@b"},
+	}
+	if !withQuery.AllowsRedirectURI("http://127.0.0.1:53124/callback?x=a@b") {
+		t.Fatal("loopback URI with @ in the query was refused")
+	}
+	if withQuery.AllowsRedirectURI("http://127.0.0.1:53124/callback?x=other") {
+		t.Fatal("loopback URI with a different query was accepted")
+	}
+
+	if err := ValidateRedirectURI("http://127.0.0.1:99999/callback"); err == nil {
+		t.Fatal("out-of-range port was accepted")
+	}
+	if MatchRedirectURI("http://127.0.0.1/callback", "http://127.0.0.1:99999/callback") {
+		t.Fatal("out-of-range port matched")
+	}
+	if MatchRedirectURI("http://127.0.0.1/callback", "http://127.0.0.1:abc/callback") {
+		t.Fatal("non-numeric port matched")
+	}
+}
+
 func TestSecretEqualConstantTime(t *testing.T) {
 	if !SecretEqual("s3cr3t-value", "s3cr3t-value") {
 		t.Fatal("matching secrets were refused")

@@ -69,6 +69,23 @@ func TestCheckConfigRefusesNonLoopbackHTTPRedirectURI(t *testing.T) {
 	}
 }
 
+func TestCheckConfigRedirectUserinfoPasswordNeverPrinted(t *testing.T) {
+	path := writeFile(t, "userinfo.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://user:pass@app.example.com/callback"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "web-app") {
+		t.Fatalf("stderr = %q, want client name", got.stderr)
+	}
+	if strings.Contains(got.stdout+got.stderr, "pass") || strings.Contains(got.stdout+got.stderr, "user:pass") {
+		t.Fatal("output contained redirect URI userinfo")
+	}
+}
+
 func TestCheckConfigRefusesRedirectURIFragment(t *testing.T) {
 	path := writeFile(t, "fragment.yaml", clientsConfigYAML(`
   - client_id: web-app
@@ -114,6 +131,12 @@ func TestCheckConfigRefusesConfidentialClientWithoutSecret(t *testing.T) {
 	if !strings.Contains(got.stderr, "api") {
 		t.Fatalf("stderr = %q, want client name", got.stderr)
 	}
+	if !strings.Contains(got.stderr, "clients[0].client_secret_env") {
+		t.Fatalf("stderr = %q, want config key", got.stderr)
+	}
+	if !strings.Contains(got.stderr, "API_SECRET") {
+		t.Fatalf("stderr = %q, want environment variable name", got.stderr)
+	}
 	if strings.Contains(got.stdout+got.stderr, "s3cr3t") {
 		t.Fatal("output contained a secret")
 	}
@@ -124,6 +147,12 @@ func TestCheckConfigRefusesConfidentialClientWithoutSecret(t *testing.T) {
 	}
 	if !strings.Contains(empty.stderr, "api") {
 		t.Fatalf("stderr = %q, want client name", empty.stderr)
+	}
+	if !strings.Contains(empty.stderr, "clients[0].client_secret_env") {
+		t.Fatalf("stderr = %q, want config key", empty.stderr)
+	}
+	if !strings.Contains(empty.stderr, "API_SECRET") {
+		t.Fatalf("stderr = %q, want environment variable name", empty.stderr)
 	}
 
 	missingRef := writeFile(t, "confidential-no-ref.yaml", clientsConfigYAML(`
@@ -156,6 +185,55 @@ func TestCheckConfigAcceptsConfidentialClientWithSecret(t *testing.T) {
 	}
 	if strings.Contains(got.stdout+got.stderr, "s3cr3t-value") {
 		t.Fatal("output contained the secret")
+	}
+}
+
+func TestLoadConfigConfidentialClientHoldsEnvSecret(t *testing.T) {
+	path := writeFile(t, "confidential-load.yaml", clientsConfigYAML(`
+  - client_id: api
+    redirect_uris: ["https://api.example.com/callback"]
+    confidential: true
+    client_secret_env: API_SECRET
+`))
+	cfg, err := LoadConfig(path, func(name string) (string, bool) {
+		switch name {
+		case "POORTER_MASTER_KEY":
+			return "master-value", true
+		case "API_SECRET":
+			return "s3cr3t-value", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := cfg.Registry.Lookup("api")
+	if !ok {
+		t.Fatal("api was not found")
+	}
+	if !got.Confidential {
+		t.Fatal("loaded client was not marked confidential")
+	}
+	if got.Secret != "s3cr3t-value" {
+		t.Fatal("loaded secret did not match the environment value")
+	}
+	if !got.CheckSecret("s3cr3t-value") {
+		t.Fatal("loaded confidential client rejected its secret")
+	}
+}
+
+func TestCheckConfigRefusesHTTPSClientID(t *testing.T) {
+	path := writeFile(t, "https-client-id.yaml", clientsConfigYAML(`
+  - client_id: https://client.example.com/metadata.json
+    redirect_uris: ["https://app.example.com/callback"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(got.stderr, "https://client.example.com/metadata.json") {
+		t.Fatalf("stderr = %q, want reserved client_id", got.stderr)
 	}
 }
 

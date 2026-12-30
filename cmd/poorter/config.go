@@ -519,10 +519,11 @@ func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
 		if cfg.Clients[i].SecretEnv == "" {
 			continue
 		}
-		secret, err := readSecret(file, fmt.Sprintf("clients[%d].client_secret_env", i), cfg.Clients[i].SecretEnv, lookup)
+		key := fmt.Sprintf("clients[%d].client_secret_env", i)
+		secret, err := readSecret(file, key, cfg.Clients[i].SecretEnv, lookup)
 		if err != nil {
 			if cfg.Clients[i].Confidential {
-				return configErrorf(file, "confidential client %q secret environment variable is unset or empty", cfg.Clients[i].ID)
+				return configErrorf(file, "confidential client %q: key %q names unset or empty environment variable %q", cfg.Clients[i].ID, key, cfg.Clients[i].SecretEnv)
 			}
 			return err
 		}
