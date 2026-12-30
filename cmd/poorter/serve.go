@@ -76,10 +76,10 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	if addr == "" {
 		addr = defaultListen
 	}
-	handler := oidc.New(oidc.Options{
+	handler := newServeHandler(oidc.New(oidc.Options{
 		Issuer: cfg.Issuer,
 		Keys:   db,
-	})
+	}), db, cfg.Keys.MasterKey, newMetrics())
 	server := newHTTPServer(addr, handler)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
