@@ -150,8 +150,11 @@ func validateMySQLMigration(migration Migration, stmts []string) error {
 
 func mysqlStatementIdempotent(stmt string) bool {
 	upper := strings.ToUpper(strings.Join(strings.Fields(stripSQLComments(stmt)), " "))
-	return strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS ") ||
-		strings.HasPrefix(upper, "DROP TABLE IF EXISTS ")
+	if strings.HasPrefix(upper, "CREATE TABLE IF NOT EXISTS ") ||
+		strings.HasPrefix(upper, "DROP TABLE IF EXISTS ") {
+		return true
+	}
+	return strings.HasPrefix(upper, "ALTER TABLE ") && strings.Contains(upper, " ADD COLUMN ")
 }
 
 func rejectUnprefixedTable(stmt string) error {
@@ -590,6 +593,9 @@ func (s *SQLStore) applyMigration(ctx context.Context, conn *sql.Conn, migration
 
 	for _, stmt := range splitSQL(migration.SQL) {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			if retryableAddColumn(stmt, err) {
+				continue
+			}
 			return sanitizeError(fmt.Errorf("migration %s failed: %w", migration.Version, err), s.dsn)
 		}
 	}
@@ -607,6 +613,9 @@ func (s *SQLStore) applyMigration(ctx context.Context, conn *sql.Conn, migration
 func (s *SQLStore) applyMigrationOnConn(ctx context.Context, conn *sql.Conn, migration Migration) error {
 	for _, stmt := range splitSQL(migration.SQL) {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			if retryableAddColumn(stmt, err) {
+				continue
+			}
 			return sanitizeError(fmt.Errorf("migration %s failed: %w", migration.Version, err), s.dsn)
 		}
 	}
@@ -659,6 +668,18 @@ func (s *SQLStore) lockSQLite(ctx context.Context, conn *sql.Conn) (func(bool), 
 
 func migrationTimestamp() string {
 	return time.Now().UTC().Format("2006-01-02 15:04:05.999999")
+}
+
+func retryableAddColumn(stmt string, err error) bool {
+	if err == nil {
+		return false
+	}
+	upper := strings.ToUpper(strings.Join(strings.Fields(stripSQLComments(stmt)), " "))
+	if !strings.HasPrefix(upper, "ALTER TABLE ") || !strings.Contains(upper, " ADD COLUMN ") {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate column")
 }
 
 func splitSQL(script string) []string {
