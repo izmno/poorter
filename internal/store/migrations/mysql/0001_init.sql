@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS poorter_schema_migrations (
+	version VARCHAR(255) NOT NULL PRIMARY KEY,
+	applied_at DATETIME(6) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
