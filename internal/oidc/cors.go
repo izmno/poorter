@@ -68,10 +68,10 @@ func (h *Handler) writeCORS(w http.ResponseWriter, r *http.Request) {
 	if origin == "" {
 		return
 	}
+	w.Header().Add("Vary", "Origin")
 	for _, allowed := range h.corsOrigins {
 		if origin == allowed {
 			w.Header().Set(corsAllowOrigin, allowed)
-			w.Header().Add("Vary", "Origin")
 			return
 		}
 	}

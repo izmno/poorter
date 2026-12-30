@@ -44,7 +44,7 @@ func TestDiscoveryDocument(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"issuer", "jwks_uri", "response_types_supported", "subject_types_supported", "id_token_signing_alg_values_supported"} {
+	for _, key := range []string{"issuer", "jwks_uri", "subject_types_supported", "id_token_signing_alg_values_supported"} {
 		if _, ok := body[key]; !ok {
 			t.Fatalf("missing %s", key)
 		}
@@ -56,10 +56,11 @@ func TestDiscoveryDocument(t *testing.T) {
 		t.Fatalf("jwks_uri = %v", body["jwks_uri"])
 	}
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
-	assertContainsAll(t, body["token_endpoint_auth_methods_supported"], []string{"none"})
-	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
 	assertContainsAll(t, body["scopes_supported"], []string{"openid", "profile", "email", "offline_access"})
-	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint"} {
+	for _, missing := range []string{
+		"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint",
+		"response_types_supported", "grant_types_supported", "token_endpoint_auth_methods_supported",
+	} {
 		if _, ok := body[missing]; ok {
 			t.Fatalf("discovery listed %s", missing)
 		}

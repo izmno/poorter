@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/izmno/poorter/internal/store"
@@ -53,6 +54,9 @@ type Handler struct {
 	now         func() time.Time
 	corsOrigins []string
 	mux         *http.ServeMux
+
+	mu         sync.RWMutex
+	registered map[Endpoint]bool
 }
 
 // New returns a handler for the configured issuer.
@@ -74,6 +78,7 @@ func New(opts Options) *Handler {
 		now:         now,
 		corsOrigins: normalizeCORSOrigins(opts.CORSOrigins),
 		mux:         http.NewServeMux(),
+		registered:  map[Endpoint]bool{},
 	}
 	h.mux.HandleFunc(discoveryPath, h.serveDiscovery)
 	h.mux.HandleFunc(metadataPath, h.serveMetadata)
@@ -85,6 +90,29 @@ func New(opts Options) *Handler {
 		h.mux.HandleFunc(metadataPath+prefix, h.serveMetadata)
 	}
 	return h
+}
+
+// Register records that an endpoint is mounted. Discovery and OAuth
+// metadata then publish that endpoint. The authorization endpoint also
+// publishes response types. The token endpoint also publishes grant
+// types and token authentication methods.
+func (h *Handler) Register(ep Endpoint) {
+	if h == nil || !knownEndpoint(ep) {
+		return
+	}
+	h.mu.Lock()
+	h.registered[ep] = true
+	h.mu.Unlock()
+}
+
+func (h *Handler) registeredEndpoints() map[Endpoint]bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[Endpoint]bool, len(h.registered))
+	for ep, ok := range h.registered {
+		out[ep] = ok
+	}
+	return out
 }
 
 // ServeHTTP writes discovery, metadata, JWKS, or an error status.
@@ -123,11 +151,11 @@ func (h *Handler) isCORSPath(path string) bool {
 }
 
 func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, metadataDocument(h.issuer, h.jwksURI))
+	writeJSON(w, http.StatusOK, metadataDocument(h.issuer, h.jwksURI, h.registeredEndpoints()))
 }
 
 func (h *Handler) serveMetadata(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, metadataDocument(h.issuer, h.jwksURI))
+	writeJSON(w, http.StatusOK, metadataDocument(h.issuer, h.jwksURI, h.registeredEndpoints()))
 }
 
 func (h *Handler) serveJWKS(w http.ResponseWriter, r *http.Request) {

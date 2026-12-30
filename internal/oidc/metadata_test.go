@@ -80,7 +80,72 @@ func TestMetadataListsPKCEAndPublicClientAuth(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
 	body := fetchJSON(t, h, metadataPath)
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
+	if _, ok := body["token_endpoint_auth_methods_supported"]; ok {
+		t.Fatal("metadata listed token_endpoint_auth_methods_supported before the token endpoint was registered")
+	}
+	if _, ok := body["grant_types_supported"]; ok {
+		t.Fatal("metadata listed grant_types_supported before the token endpoint was registered")
+	}
+
+	h.Register(TokenEndpoint)
+	body = fetchJSON(t, h, metadataPath)
 	assertContainsAll(t, body["token_endpoint_auth_methods_supported"], []string{"none"})
+	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
+	if body["token_endpoint"] != testIssuer+"/token" {
+		t.Fatalf("token_endpoint = %v", body["token_endpoint"])
+	}
+}
+
+func TestRegisteredEndpointsPublishMetadata(t *testing.T) {
+	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
+	h.Register(AuthorizationEndpoint)
+	body := fetchJSON(t, h, discoveryPath)
+	if body["authorization_endpoint"] != testIssuer+"/authorize" {
+		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
+	}
+	assertStringList(t, body["response_types_supported"], []string{"code"})
+	if _, ok := body["grant_types_supported"]; ok {
+		t.Fatal("grant types appeared before the token endpoint was registered")
+	}
+
+	h.Register(TokenEndpoint)
+	h.Register(RegistrationEndpoint)
+	h.Register(RevocationEndpoint)
+	h.Register(UserinfoEndpoint)
+	discovery := fetchJSON(t, h, discoveryPath)
+	metadata := fetchJSON(t, h, metadataPath)
+	if !reflect.DeepEqual(discovery, metadata) {
+		t.Fatalf("metadata = %v, discovery = %v", metadata, discovery)
+	}
+	if discovery["token_endpoint"] != testIssuer+"/token" {
+		t.Fatalf("token_endpoint = %v", discovery["token_endpoint"])
+	}
+	if discovery["registration_endpoint"] != testIssuer+"/register" {
+		t.Fatalf("registration_endpoint = %v", discovery["registration_endpoint"])
+	}
+	if discovery["revocation_endpoint"] != testIssuer+"/revoke" {
+		t.Fatalf("revocation_endpoint = %v", discovery["revocation_endpoint"])
+	}
+	if discovery["userinfo_endpoint"] != testIssuer+"/userinfo" {
+		t.Fatalf("userinfo_endpoint = %v", discovery["userinfo_endpoint"])
+	}
+	assertContainsAll(t, discovery["grant_types_supported"], []string{"authorization_code", "refresh_token"})
+	assertContainsAll(t, discovery["token_endpoint_auth_methods_supported"], []string{"none"})
+}
+
+func TestPathIssuerRegisteredEndpointUsesConfiguredIssuer(t *testing.T) {
+	issuer := "https://auth.example.com/tenant1"
+	h := New(Options{Issuer: issuer, Keys: staticKeys{}})
+	h.Register(AuthorizationEndpoint)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, metadataPath+"/tenant1", nil)
+	req.Host = "evil.example.com"
+	req.Header.Set("X-Forwarded-Host", "evil.example.com")
+	h.ServeHTTP(rec, req)
+	body := decodeJSON(t, rec)
+	if body["authorization_endpoint"] != issuer+"/authorize" {
+		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
+	}
 }
 
 func TestMetadataIssuerEqualsConfiguredIssuer(t *testing.T) {
@@ -118,6 +183,9 @@ func TestCORSAllowsConfiguredOriginOnMetadataAndJWKS(t *testing.T) {
 		if got := rec.Header().Get(corsAllowOrigin); got != testCORSOrigin {
 			t.Fatalf("%s Access-Control-Allow-Origin = %q", path, got)
 		}
+		if got := rec.Header().Get("Vary"); got != "Origin" {
+			t.Fatalf("%s Vary = %q", path, got)
+		}
 	}
 }
 
@@ -133,6 +201,9 @@ func TestCORSOmitsHeaderForOtherOrMissingOrigins(t *testing.T) {
 	if got := rec.Header().Get(corsAllowOrigin); got != "" {
 		t.Fatalf("unexpected CORS header %q for other origin", got)
 	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("denied origin Vary = %q, want Origin", got)
+	}
 
 	none := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
 	rec = httptest.NewRecorder()
@@ -144,6 +215,9 @@ func TestCORSOmitsHeaderForOtherOrMissingOrigins(t *testing.T) {
 	}
 	if got := rec.Header().Get(corsAllowOrigin); got != "" {
 		t.Fatalf("unexpected CORS header %q when no origin is configured", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("unconfigured origin Vary = %q, want Origin", got)
 	}
 }
 
