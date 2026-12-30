@@ -1,35 +1,60 @@
 package oidc
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/izmno/poorter/internal/clients"
 )
 
-// Endpoint names a protocol endpoint that registers itself with metadata
-// when it is mounted.
-type Endpoint string
+// Kind names a protocol endpoint that can register with metadata.
+type Kind string
 
 const (
-	AuthorizationEndpoint Endpoint = "authorization"
-	TokenEndpoint         Endpoint = "token"
-	RegistrationEndpoint  Endpoint = "registration"
-	RevocationEndpoint    Endpoint = "revocation"
-	UserinfoEndpoint      Endpoint = "userinfo"
+	Authorization Kind = "authorization"
+	Token         Kind = "token"
+	Registration  Kind = "registration"
+	Revocation    Kind = "revocation"
+	Userinfo      Kind = "userinfo"
 )
 
-var endpointPaths = map[Endpoint]string{
-	AuthorizationEndpoint: "/authorize",
-	TokenEndpoint:         "/token",
-	RegistrationEndpoint:  "/register",
-	RevocationEndpoint:    "/revoke",
-	UserinfoEndpoint:      "/userinfo",
+// Endpoint is one mounted protocol handler and the capabilities it enforces.
+type Endpoint struct {
+	Kind          Kind
+	Path          string
+	Handler       http.Handler
+	GrantTypes    []string
+	ResponseTypes []string
+	AuthMethods   []string
+}
+
+var knownKinds = map[Kind]struct{}{
+	Authorization: {},
+	Token:         {},
+	Registration:  {},
+	Revocation:    {},
+	Userinfo:      {},
+}
+
+var knownGrantTypes = map[string]struct{}{
+	"authorization_code": {},
+	"refresh_token":      {},
+}
+
+var knownResponseTypes = map[string]struct{}{
+	"code": {},
+}
+
+var knownAuthMethods = map[string]struct{}{
+	"none":                {},
+	"client_secret_basic": {},
+	"client_secret_post":  {},
 }
 
 // metadataDocumentBody is the shared JSON document served as OIDC
 // discovery and as OAuth authorization server metadata. Endpoint URLs
-// and the grant, response and auth-method lists appear only after the
-// endpoint that serves them is registered.
+// and capability lists come only from mounted registrations.
 type metadataDocumentBody struct {
 	Issuer                            string   `json:"issuer"`
 	JWKSURI                           string   `json:"jwks_uri"`
@@ -48,7 +73,7 @@ type metadataDocumentBody struct {
 	ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported"`
 }
 
-func metadataDocument(issuer, jwksURI string, registered map[Endpoint]bool) metadataDocumentBody {
+func metadataDocument(issuer, jwksURI string, registered []Endpoint) metadataDocumentBody {
 	supported, _ := clients.AuthorizationServerMetadata()["client_id_metadata_document_supported"].(bool)
 	doc := metadataDocumentBody{
 		Issuer:                            issuer,
@@ -59,36 +84,91 @@ func metadataDocument(issuer, jwksURI string, registered map[Endpoint]bool) meta
 		ScopesSupported:                   []string{"openid", "profile", "email", "offline_access"},
 		ClientIDMetadataDocumentSupported: supported,
 	}
-	if registered[AuthorizationEndpoint] {
-		doc.AuthorizationEndpoint = endpointURL(issuer, AuthorizationEndpoint)
-		doc.ResponseTypesSupported = []string{"code"}
-	}
-	if registered[TokenEndpoint] {
-		doc.TokenEndpoint = endpointURL(issuer, TokenEndpoint)
-		doc.GrantTypesSupported = []string{"authorization_code", "refresh_token"}
-		doc.TokenEndpointAuthMethodsSupported = []string{"none", "client_secret_basic", "client_secret_post"}
-	}
-	if registered[RegistrationEndpoint] {
-		doc.RegistrationEndpoint = endpointURL(issuer, RegistrationEndpoint)
-	}
-	if registered[RevocationEndpoint] {
-		doc.RevocationEndpoint = endpointURL(issuer, RevocationEndpoint)
-	}
-	if registered[UserinfoEndpoint] {
-		doc.UserinfoEndpoint = endpointURL(issuer, UserinfoEndpoint)
+	for _, ep := range registered {
+		url := endpointURL(issuer, ep.Path)
+		switch ep.Kind {
+		case Authorization:
+			doc.AuthorizationEndpoint = url
+			doc.ResponseTypesSupported = append([]string(nil), ep.ResponseTypes...)
+		case Token:
+			doc.TokenEndpoint = url
+			doc.GrantTypesSupported = append([]string(nil), ep.GrantTypes...)
+			doc.TokenEndpointAuthMethodsSupported = append([]string(nil), ep.AuthMethods...)
+		case Registration:
+			doc.RegistrationEndpoint = url
+		case Revocation:
+			doc.RevocationEndpoint = url
+		case Userinfo:
+			doc.UserinfoEndpoint = url
+		}
 	}
 	return doc
 }
 
-func endpointURL(issuer string, ep Endpoint) string {
-	path, ok := endpointPaths[ep]
-	if !ok {
-		return ""
-	}
+func endpointURL(issuer, path string) string {
 	return strings.TrimRight(issuer, "/") + path
 }
 
-func knownEndpoint(ep Endpoint) bool {
-	_, ok := endpointPaths[ep]
-	return ok
+func validateEndpoint(ep Endpoint) error {
+	if _, ok := knownKinds[ep.Kind]; !ok {
+		return fmt.Errorf("unknown endpoint kind")
+	}
+	if ep.Handler == nil {
+		return fmt.Errorf("endpoint handler is required")
+	}
+	if ep.Path == "" || !strings.HasPrefix(ep.Path, "/") || strings.Contains(ep.Path, "?") || strings.Contains(ep.Path, "#") {
+		return fmt.Errorf("endpoint path is invalid")
+	}
+	switch ep.Kind {
+	case Authorization:
+		if err := requireCapabilities("response type", ep.ResponseTypes, knownResponseTypes); err != nil {
+			return err
+		}
+		if len(ep.GrantTypes) > 0 || len(ep.AuthMethods) > 0 {
+			return fmt.Errorf("authorization endpoint declared an unsupported capability")
+		}
+	case Token:
+		if err := requireCapabilities("grant type", ep.GrantTypes, knownGrantTypes); err != nil {
+			return err
+		}
+		if err := requireCapabilities("auth method", ep.AuthMethods, knownAuthMethods); err != nil {
+			return err
+		}
+		if len(ep.ResponseTypes) > 0 {
+			return fmt.Errorf("token endpoint declared an unsupported capability")
+		}
+	default:
+		if len(ep.GrantTypes) > 0 || len(ep.ResponseTypes) > 0 || len(ep.AuthMethods) > 0 {
+			return fmt.Errorf("endpoint declared an unsupported capability")
+		}
+	}
+	return nil
+}
+
+func requireCapabilities(name string, values []string, known map[string]struct{}) error {
+	if len(values) == 0 {
+		return fmt.Errorf("endpoint declared an empty %s", name)
+	}
+	seen := map[string]struct{}{}
+	for _, value := range values {
+		if value == "" {
+			return fmt.Errorf("endpoint declared an empty %s", name)
+		}
+		if _, ok := known[value]; !ok {
+			return fmt.Errorf("endpoint declared an unknown %s", name)
+		}
+		if _, dup := seen[value]; dup {
+			return fmt.Errorf("endpoint declared a duplicate %s", name)
+		}
+		seen[value] = struct{}{}
+	}
+	return nil
+}
+
+func cloneEndpoint(ep Endpoint) Endpoint {
+	out := ep
+	out.GrantTypes = append([]string(nil), ep.GrantTypes...)
+	out.ResponseTypes = append([]string(nil), ep.ResponseTypes...)
+	out.AuthMethods = append([]string(nil), ep.AuthMethods...)
+	return out
 }

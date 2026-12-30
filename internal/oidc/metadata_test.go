@@ -29,6 +29,9 @@ func TestMetadataEndpointReturnsJSON(t *testing.T) {
 	if got := rec.Header().Get("Cache-Control"); got != cacheControl {
 		t.Fatalf("Cache-Control = %q", got)
 	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("Vary = %q, want Origin", got)
+	}
 }
 
 func TestMetadataMatchesOIDCDiscovery(t *testing.T) {
@@ -87,18 +90,80 @@ func TestMetadataListsPKCEAndPublicClientAuth(t *testing.T) {
 		t.Fatal("metadata listed grant_types_supported before the token endpoint was registered")
 	}
 
-	h.Register(TokenEndpoint)
+	if err := h.Register(fakeTokenEndpoint([]string{"authorization_code"}, []string{"none"}, nil)); err != nil {
+		t.Fatal(err)
+	}
 	body = fetchJSON(t, h, metadataPath)
-	assertContainsAll(t, body["token_endpoint_auth_methods_supported"], []string{"none"})
-	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
+	assertStringList(t, body["token_endpoint_auth_methods_supported"], []string{"none"})
+	assertStringList(t, body["grant_types_supported"], []string{"authorization_code"})
 	if body["token_endpoint"] != testIssuer+"/token" {
 		t.Fatalf("token_endpoint = %v", body["token_endpoint"])
 	}
 }
 
+func TestRegisteredTokenEndpointPublishesDeclaredCapabilities(t *testing.T) {
+	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
+	reached := false
+	if err := h.Register(Endpoint{
+		Kind:        Token,
+		Path:        "/token",
+		Handler:     http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true; w.WriteHeader(http.StatusNoContent) }),
+		GrantTypes:  []string{"authorization_code"},
+		AuthMethods: []string{"none"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	body := fetchJSON(t, h, metadataPath)
+	assertStringList(t, body["grant_types_supported"], []string{"authorization_code"})
+	assertStringList(t, body["token_endpoint_auth_methods_supported"], []string{"none"})
+	if _, ok := body["authorization_endpoint"]; ok {
+		t.Fatal("token registration published authorization_endpoint")
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/token", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST /token status = %d", rec.Code)
+	}
+	if !reached {
+		t.Fatal("POST /token did not reach the registered handler")
+	}
+}
+
+func TestRegisterRefusesInvalidOrDuplicateEndpoints(t *testing.T) {
+	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	if err := h.Register(Endpoint{Kind: Token, Path: "/token", GrantTypes: []string{"authorization_code"}, AuthMethods: []string{"none"}}); err == nil {
+		t.Fatal("registration without a handler succeeded")
+	}
+	if err := h.Register(Endpoint{Kind: Token, Path: "/token", Handler: handler, GrantTypes: []string{""}, AuthMethods: []string{"none"}}); err == nil {
+		t.Fatal("registration with an empty grant type succeeded")
+	}
+	if err := h.Register(Endpoint{Kind: Token, Path: "/token", Handler: handler, GrantTypes: []string{"password"}, AuthMethods: []string{"none"}}); err == nil {
+		t.Fatal("registration with an unknown grant type succeeded")
+	}
+	if err := h.Register(Endpoint{Kind: Token, Path: "/token", Handler: handler, AuthMethods: []string{"none"}}); err == nil {
+		t.Fatal("registration with empty grant types succeeded")
+	}
+	if err := h.Register(fakeTokenEndpoint([]string{"authorization_code"}, []string{"none"}, handler)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Register(fakeTokenEndpoint([]string{"authorization_code"}, []string{"none"}, handler)); err == nil {
+		t.Fatal("duplicate registration succeeded")
+	}
+}
+
 func TestRegisteredEndpointsPublishMetadata(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
-	h.Register(AuthorizationEndpoint)
+	if err := h.Register(Endpoint{
+		Kind:          Authorization,
+		Path:          "/authorize",
+		Handler:       http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		ResponseTypes: []string{"code"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	body := fetchJSON(t, h, discoveryPath)
 	if body["authorization_endpoint"] != testIssuer+"/authorize" {
 		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
@@ -108,10 +173,18 @@ func TestRegisteredEndpointsPublishMetadata(t *testing.T) {
 		t.Fatal("grant types appeared before the token endpoint was registered")
 	}
 
-	h.Register(TokenEndpoint)
-	h.Register(RegistrationEndpoint)
-	h.Register(RevocationEndpoint)
-	h.Register(UserinfoEndpoint)
+	if err := h.Register(fakeTokenEndpoint([]string{"authorization_code", "refresh_token"}, []string{"none", "client_secret_basic"}, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Register(Endpoint{Kind: Registration, Path: "/register", Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Register(Endpoint{Kind: Revocation, Path: "/revoke", Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Register(Endpoint{Kind: Userinfo, Path: "/userinfo", Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}); err != nil {
+		t.Fatal(err)
+	}
 	discovery := fetchJSON(t, h, discoveryPath)
 	metadata := fetchJSON(t, h, metadataPath)
 	if !reflect.DeepEqual(discovery, metadata) {
@@ -129,14 +202,21 @@ func TestRegisteredEndpointsPublishMetadata(t *testing.T) {
 	if discovery["userinfo_endpoint"] != testIssuer+"/userinfo" {
 		t.Fatalf("userinfo_endpoint = %v", discovery["userinfo_endpoint"])
 	}
-	assertContainsAll(t, discovery["grant_types_supported"], []string{"authorization_code", "refresh_token"})
-	assertContainsAll(t, discovery["token_endpoint_auth_methods_supported"], []string{"none"})
+	assertStringList(t, discovery["grant_types_supported"], []string{"authorization_code", "refresh_token"})
+	assertStringList(t, discovery["token_endpoint_auth_methods_supported"], []string{"none", "client_secret_basic"})
 }
 
 func TestPathIssuerRegisteredEndpointUsesConfiguredIssuer(t *testing.T) {
 	issuer := "https://auth.example.com/tenant1"
 	h := New(Options{Issuer: issuer, Keys: staticKeys{}})
-	h.Register(AuthorizationEndpoint)
+	if err := h.Register(Endpoint{
+		Kind:          Authorization,
+		Path:          "/authorize",
+		Handler:       http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		ResponseTypes: []string{"code"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, metadataPath+"/tenant1", nil)
 	req.Host = "evil.example.com"
@@ -203,6 +283,23 @@ func TestCORSOmitsHeaderForOtherOrMissingOrigins(t *testing.T) {
 	}
 	if got := rec.Header().Get("Vary"); got != "Origin" {
 		t.Fatalf("denied origin Vary = %q, want Origin", got)
+	}
+
+	noOrigin := httptest.NewRecorder()
+	configured.ServeHTTP(noOrigin, httptest.NewRequest(http.MethodGet, metadataPath, nil))
+	if noOrigin.Code != http.StatusOK {
+		t.Fatalf("metadata without Origin status = %d", noOrigin.Code)
+	}
+	if got := noOrigin.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("metadata without Origin Vary = %q, want Origin", got)
+	}
+	jwksNoOrigin := httptest.NewRecorder()
+	configured.ServeHTTP(jwksNoOrigin, httptest.NewRequest(http.MethodGet, jwksPath, nil))
+	if jwksNoOrigin.Code != http.StatusOK {
+		t.Fatalf("jwks without Origin status = %d", jwksNoOrigin.Code)
+	}
+	if got := jwksNoOrigin.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("jwks without Origin Vary = %q, want Origin", got)
 	}
 
 	none := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
@@ -294,6 +391,19 @@ func TestNormalizeCORSOrigin(t *testing.T) {
 	}
 	if _, ok := NormalizeCORSOrigin("http://127.0.0.1:3000"); !ok {
 		t.Fatal("loopback http origin was refused")
+	}
+}
+
+func fakeTokenEndpoint(grants, methods []string, handler http.Handler) Endpoint {
+	if handler == nil {
+		handler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	}
+	return Endpoint{
+		Kind:        Token,
+		Path:        "/token",
+		Handler:     handler,
+		GrantTypes:  grants,
+		AuthMethods: methods,
 	}
 }
 

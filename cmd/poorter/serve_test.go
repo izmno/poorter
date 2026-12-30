@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -319,23 +320,41 @@ func portOpen(addr string) bool {
 	return true
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type serveProc struct {
 	cmd    *exec.Cmd
-	stdout *strings.Builder
-	stderr *strings.Builder
+	stdout *lockedBuffer
+	stderr *lockedBuffer
 }
 
 func startServe(t *testing.T, cfg, dsn, master string) *serveProc {
 	t.Helper()
 	cmd := exec.Command(poorterBin, "serve", "--config", cfg)
 	cmd.Env = append(os.Environ(), keysEnv(dsn, master)...)
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &lockedBuffer{}
+	stderr := &lockedBuffer{}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	proc := &serveProc{cmd: cmd, stdout: &stdout, stderr: &stderr}
+	proc := &serveProc{cmd: cmd, stdout: stdout, stderr: stderr}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if strings.Contains(stdout.String(), "listening on ") {

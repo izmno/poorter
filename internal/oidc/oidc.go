@@ -8,6 +8,7 @@ package oidc
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -56,7 +57,9 @@ type Handler struct {
 	mux         *http.ServeMux
 
 	mu         sync.RWMutex
-	registered map[Endpoint]bool
+	registered []Endpoint
+	kinds      map[Kind]struct{}
+	paths      map[string]struct{}
 }
 
 // New returns a handler for the configured issuer.
@@ -78,7 +81,8 @@ func New(opts Options) *Handler {
 		now:         now,
 		corsOrigins: normalizeCORSOrigins(opts.CORSOrigins),
 		mux:         http.NewServeMux(),
-		registered:  map[Endpoint]bool{},
+		kinds:       map[Kind]struct{}{},
+		paths:       map[string]struct{}{},
 	}
 	h.mux.HandleFunc(discoveryPath, h.serveDiscovery)
 	h.mux.HandleFunc(metadataPath, h.serveMetadata)
@@ -92,25 +96,46 @@ func New(opts Options) *Handler {
 	return h
 }
 
-// Register records that an endpoint is mounted. Discovery and OAuth
-// metadata then publish that endpoint. The authorization endpoint also
-// publishes response types. The token endpoint also publishes grant
-// types and token authentication methods.
-func (h *Handler) Register(ep Endpoint) {
-	if h == nil || !knownEndpoint(ep) {
-		return
+// Register mounts an endpoint and records the capabilities it enforces.
+// Discovery and OAuth metadata publish the endpoint URL and those
+// capabilities only after this call succeeds.
+func (h *Handler) Register(ep Endpoint) error {
+	if h == nil {
+		return fmt.Errorf("handler is required")
 	}
+	if err := validateEndpoint(ep); err != nil {
+		return err
+	}
+	if reservedMetadataPath(ep.Path, h.issuer) {
+		return fmt.Errorf("endpoint path is reserved")
+	}
+	cloned := cloneEndpoint(ep)
+
 	h.mu.Lock()
-	h.registered[ep] = true
-	h.mu.Unlock()
+	defer h.mu.Unlock()
+	if _, dup := h.kinds[cloned.Kind]; dup {
+		return fmt.Errorf("endpoint already registered")
+	}
+	if _, dup := h.paths[cloned.Path]; dup {
+		return fmt.Errorf("endpoint already registered")
+	}
+	h.mux.Handle(cloned.Path, cloned.Handler)
+	if prefix := issuerPath(h.issuer); prefix != "" {
+		h.mux.Handle(prefix+cloned.Path, cloned.Handler)
+		h.paths[prefix+cloned.Path] = struct{}{}
+	}
+	h.kinds[cloned.Kind] = struct{}{}
+	h.paths[cloned.Path] = struct{}{}
+	h.registered = append(h.registered, cloned)
+	return nil
 }
 
-func (h *Handler) registeredEndpoints() map[Endpoint]bool {
+func (h *Handler) registeredEndpoints() []Endpoint {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	out := make(map[Endpoint]bool, len(h.registered))
-	for ep, ok := range h.registered {
-		out[ep] = ok
+	out := make([]Endpoint, len(h.registered))
+	for i, ep := range h.registered {
+		out[i] = cloneEndpoint(ep)
 	}
 	return out
 }
@@ -126,6 +151,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mux.ServeHTTP(w, r)
+}
+
+func reservedMetadataPath(path, issuer string) bool {
+	if path == discoveryPath || path == metadataPath || path == jwksPath {
+		return true
+	}
+	prefix := issuerPath(issuer)
+	if prefix == "" {
+		return false
+	}
+	return path == prefix+discoveryPath || path == prefix+metadataPath || path == prefix+jwksPath || path == metadataPath+prefix
 }
 
 func (h *Handler) isDocumentPath(path string) bool {
