@@ -107,6 +107,18 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 		t.Fatalf("issuer = %v", body["issuer"])
 	}
 
+	meta := getURL(t, "http://"+listen+"/.well-known/oauth-authorization-server")
+	if meta.status != http.StatusOK {
+		t.Fatalf("metadata status = %d", meta.status)
+	}
+	var metaBody map[string]any
+	if err := json.Unmarshal([]byte(meta.body), &metaBody); err != nil {
+		t.Fatal(err)
+	}
+	if metaBody["issuer"] != "https://auth.example.com" {
+		t.Fatalf("metadata issuer = %v", metaBody["issuer"])
+	}
+
 	jwks := getURL(t, "http://"+listen+"/jwks")
 	if jwks.status != http.StatusOK {
 		t.Fatalf("jwks status = %d", jwks.status)

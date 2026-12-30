@@ -10,6 +10,7 @@ import (
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/keys"
+	"github.com/izmno/poorter/internal/oidc"
 	"gopkg.in/yaml.v3"
 )
 
@@ -63,6 +64,11 @@ type Keys struct {
 	Algorithm    string
 }
 
+// CORS holds browser origins allowed to read metadata and JWKS.
+type CORS struct {
+	AllowedOrigins []string
+}
+
 // Config is the loaded and validated configuration. Secret values are held
 // only in memory and must never be written to logs or error messages.
 type Config struct {
@@ -75,6 +81,7 @@ type Config struct {
 	Connectors []Connector
 	Store      Store
 	Keys       Keys
+	CORS       CORS
 }
 
 type configError struct {
@@ -129,6 +136,10 @@ var cimdFields = map[string]fieldSpec{
 	"patterns":  {kind: kindStringList},
 }
 
+var corsFields = map[string]fieldSpec{
+	"allowed_origins": {kind: kindStringList},
+}
+
 var rootFields = map[string]fieldSpec{
 	"issuer":     {kind: kindHTTPSURL, required: true},
 	"listen":     {kind: kindString},
@@ -137,6 +148,7 @@ var rootFields = map[string]fieldSpec{
 	"store":      {kind: kindMap, fields: storeFields},
 	"keys":       {kind: kindMap, required: true, fields: keysFields},
 	"cimd":       {kind: kindMap, fields: cimdFields},
+	"cors":       {kind: kindMap, fields: corsFields},
 }
 
 type envLookup func(string) (string, bool)
@@ -199,6 +211,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 	}
 	cfg := buildConfig(values)
 	if err := validateClients(path, cfg); err != nil {
+		return nil, err
+	}
+	if err := validateCORS(path, cfg); err != nil {
 		return nil, err
 	}
 	if err := resolveSecrets(path, cfg, lookup); err != nil {
@@ -567,7 +582,30 @@ func buildConfig(values map[string]any) *Config {
 			cfg.CIMD.Patterns = v
 		}
 	}
+	if m, ok := values["cors"].(map[string]any); ok {
+		if v, ok := m["allowed_origins"].([]string); ok {
+			cfg.CORS.AllowedOrigins = v
+		}
+	}
 	return cfg
+}
+
+func validateCORS(file string, cfg *Config) error {
+	normalized := make([]string, 0, len(cfg.CORS.AllowedOrigins))
+	seen := map[string]struct{}{}
+	for i, origin := range cfg.CORS.AllowedOrigins {
+		got, ok := oidc.NormalizeCORSOrigin(origin)
+		if !ok {
+			return configErrorf(file, "invalid value for key %q", fmt.Sprintf("cors.allowed_origins[%d]", i))
+		}
+		if _, dup := seen[got]; dup {
+			return configErrorf(file, "duplicate value for key %q", "cors.allowed_origins")
+		}
+		seen[got] = struct{}{}
+		normalized = append(normalized, got)
+	}
+	cfg.CORS.AllowedOrigins = normalized
+	return nil
 }
 
 func resolveSecrets(file string, cfg *Config, lookup envLookup) error {

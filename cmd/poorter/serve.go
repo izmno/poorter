@@ -77,8 +77,9 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 		addr = defaultListen
 	}
 	handler := oidc.New(oidc.Options{
-		Issuer: cfg.Issuer,
-		Keys:   db,
+		Issuer:      cfg.Issuer,
+		Keys:        db,
+		CORSOrigins: cfg.CORS.AllowedOrigins,
 	})
 	server := newHTTPServer(addr, handler)
 

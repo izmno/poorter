@@ -56,9 +56,10 @@ func TestDiscoveryDocument(t *testing.T) {
 		t.Fatalf("jwks_uri = %v", body["jwks_uri"])
 	}
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
+	assertContainsAll(t, body["token_endpoint_auth_methods_supported"], []string{"none"})
 	assertContainsAll(t, body["grant_types_supported"], []string{"authorization_code", "refresh_token"})
 	assertContainsAll(t, body["scopes_supported"], []string{"openid", "profile", "email", "offline_access"})
-	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint"} {
+	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint"} {
 		if _, ok := body[missing]; ok {
 			t.Fatalf("discovery listed %s", missing)
 		}
@@ -70,7 +71,7 @@ func TestDiscoveryDocument(t *testing.T) {
 
 func TestUnsupportedMethods(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
-	for _, path := range []string{discoveryPath, jwksPath} {
+	for _, path := range []string{discoveryPath, metadataPath, jwksPath} {
 		for _, method := range []string{http.MethodPost, http.MethodHead, http.MethodPut} {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(method, path, nil)
