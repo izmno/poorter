@@ -123,6 +123,9 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	if body["authorization_endpoint"] != "https://auth.example.com/authorize" {
 		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
 	}
+	if body["token_endpoint"] != "https://auth.example.com/token" {
+		t.Fatalf("token_endpoint = %v", body["token_endpoint"])
+	}
 	if got, _ := body["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
 		t.Fatalf("response_types_supported = %v", body["response_types_supported"])
 	}

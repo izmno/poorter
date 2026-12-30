@@ -135,10 +135,22 @@ func (c *oidcConnector) Finish(ctx context.Context, rec store.UpstreamState, cod
 		return Identity{}, err
 	}
 	return Identity{
-		Issuer:  c.cfg.Issuer,
-		Subject: subject,
-		Claims:  claims,
+		Issuer:   c.cfg.Issuer,
+		Subject:  subject,
+		AuthTime: authTimeFromClaims(claims, c.now()),
+		Claims:   claims,
 	}, nil
+}
+
+func authTimeFromClaims(claims map[string]any, now time.Time) time.Time {
+	authTime, ok := numericDate(claims["auth_time"])
+	if !ok {
+		return time.Time{}
+	}
+	if authTime.After(now.Add(clockSkew)) {
+		return time.Time{}
+	}
+	return authTime
 }
 
 func subjectFromClaims(claims map[string]any, subjectClaim, emailClaim string) (string, error) {

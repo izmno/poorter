@@ -21,6 +21,21 @@ Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`,
 
 Until a consent screen is implemented, Poorter issues an authorization code only for an operator-listed static client. Any other client, including a CIMD client, is redirected to its validated redirect URI with `error=consent_required`. That decision lives in `oauth.ConsentAllows`, which a later consent screen replaces.
 
+## Tokens
+
+```yaml
+issuer: https://auth.example.com
+audience: https://api.example.com
+access_token_lifetime: 10m
+token_rate_limit: 60
+```
+
+`audience` is the default access-token audience until resource indicators set `aud`. When it is omitted, the audience is the issuer.
+
+`access_token_lifetime` is a Go duration in whole seconds. The default is `10m`. Values shorter than `1m` or longer than `10m` are refused, matching the retired-key JWKS overlap so tokens never outlive their published key.
+
+`token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After` and do not resolve the client. The limiter tracks a bounded number of client addresses and evicts the oldest. Behind a reverse proxy, every client shares the proxy address and therefore shares one limit.
+
 ## Client ID Metadata Documents
 
 ```yaml
@@ -62,7 +77,7 @@ cors:
 1. When no next key exists, rotate creates a next key. The next key is published in `/jwks` and is not used for signing. The current signing key stays active.
 2. When a next key already exists, rotate promotes that key to the signing key and retires the previous signing key. The retirement time is recorded in the same transaction.
 
-A retired public key stays in `/jwks` for 10 minutes, the longest lifetime of a token that key signed, and then drops out. Concurrent rotate commands are locked so the database never stores two signing keys or two next keys. The command prints only the key id and algorithm.
+A retired public key stays in `/jwks` for 10 minutes, the longest allowed access-token lifetime, and then drops out. Concurrent rotate commands are locked so the database never stores two signing keys or two next keys. The command prints only the key id and algorithm.
 
 ## Store
 

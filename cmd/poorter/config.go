@@ -6,7 +6,9 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/keys"
@@ -31,6 +33,7 @@ const (
 	kindEnum
 	kindHTTPSURL
 	kindBool
+	kindInt
 )
 
 type fieldSpec struct {
@@ -76,16 +79,21 @@ type CORS struct {
 // Config is the loaded and validated configuration. Secret values are held
 // only in memory and must never be written to logs or error messages.
 type Config struct {
-	Issuer     string
-	Listen     string
-	Clients    []Client
-	Registry   *clients.Registry
-	CIMD       clients.Policy
-	Resolver   *clients.Resolver
-	Connectors []Connector
-	Store      Store
-	Keys       Keys
-	CORS       CORS
+	Issuer                 string
+	Listen                 string
+	Audience               string
+	AccessTokenLifetime    time.Duration
+	AccessTokenLifetimeRaw string
+	TokenRateLimit         int
+	TokenRateLimitSet      bool
+	Clients                []Client
+	Registry               *clients.Registry
+	CIMD                   clients.Policy
+	Resolver               *clients.Resolver
+	Connectors             []Connector
+	Store                  Store
+	Keys                   Keys
+	CORS                   CORS
 }
 
 type configError struct {
@@ -149,14 +157,17 @@ var corsFields = map[string]fieldSpec{
 }
 
 var rootFields = map[string]fieldSpec{
-	"issuer":     {kind: kindHTTPSURL, required: true},
-	"listen":     {kind: kindString},
-	"clients":    {kind: kindMapList, fields: clientFields},
-	"connectors": {kind: kindMapList, fields: connectorFields},
-	"store":      {kind: kindMap, fields: storeFields},
-	"keys":       {kind: kindMap, required: true, fields: keysFields},
-	"cimd":       {kind: kindMap, fields: cimdFields},
-	"cors":       {kind: kindMap, fields: corsFields},
+	"issuer":                {kind: kindHTTPSURL, required: true},
+	"listen":                {kind: kindString},
+	"audience":              {kind: kindHTTPSURL},
+	"access_token_lifetime": {kind: kindString},
+	"token_rate_limit":      {kind: kindInt},
+	"clients":               {kind: kindMapList, fields: clientFields},
+	"connectors":            {kind: kindMapList, fields: connectorFields},
+	"store":                 {kind: kindMap, fields: storeFields},
+	"keys":                  {kind: kindMap, required: true, fields: keysFields},
+	"cimd":                  {kind: kindMap, fields: cimdFields},
+	"cors":                  {kind: kindMap, fields: corsFields},
 }
 
 type envLookup func(string) (string, bool)
@@ -225,6 +236,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 		return nil, err
 	}
 	if err := validateCORS(path, cfg); err != nil {
+		return nil, err
+	}
+	if err := validateTokenSettings(path, cfg); err != nil {
 		return nil, err
 	}
 	if err := resolveSecrets(path, cfg, lookup); err != nil {
@@ -431,6 +445,12 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 			return nil, err
 		}
 		return b, nil
+	case kindInt:
+		n, err := scalarInt(file, path, node)
+		if err != nil {
+			return nil, err
+		}
+		return n, nil
 	case kindSecret:
 		s, err := scalarString(file, path, node)
 		if err != nil {
@@ -490,6 +510,18 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 	}
 }
 
+func scalarInt(file, path string, node *yaml.Node) (int, error) {
+	node = derefAlias(node)
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!int" {
+		return 0, configErrorf(file, "invalid type for key %q: expected int", path)
+	}
+	n, err := strconv.Atoi(node.Value)
+	if err != nil {
+		return 0, configErrorf(file, "invalid value for key %q", path)
+	}
+	return n, nil
+}
+
 func scalarBool(file, path string, node *yaml.Node) (bool, error) {
 	node = derefAlias(node)
 	if node == nil || node.Kind != yaml.ScalarNode || node.Tag != "!!bool" {
@@ -546,6 +578,16 @@ func buildConfig(values map[string]any) *Config {
 	}
 	if v, ok := values["listen"].(string); ok {
 		cfg.Listen = v
+	}
+	if v, ok := values["audience"].(string); ok {
+		cfg.Audience = v
+	}
+	if v, ok := values["access_token_lifetime"].(string); ok {
+		cfg.AccessTokenLifetimeRaw = v
+	}
+	if v, ok := values["token_rate_limit"].(int); ok {
+		cfg.TokenRateLimit = v
+		cfg.TokenRateLimitSet = true
 	}
 	if items, ok := values["clients"].([]map[string]any); ok {
 		for _, item := range items {
@@ -661,6 +703,29 @@ func validateCORS(file string, cfg *Config) error {
 		normalized = append(normalized, got)
 	}
 	cfg.CORS.AllowedOrigins = normalized
+	return nil
+}
+
+func validateTokenSettings(file string, cfg *Config) error {
+	if strings.TrimSpace(cfg.Audience) == "" {
+		cfg.Audience = cfg.Issuer
+	}
+	raw := strings.TrimSpace(cfg.AccessTokenLifetimeRaw)
+	if raw == "" {
+		cfg.AccessTokenLifetime = 10 * time.Minute
+	} else {
+		lifetime, err := time.ParseDuration(raw)
+		if err != nil || lifetime < time.Minute || lifetime > 10*time.Minute || lifetime%time.Second != 0 {
+			return configErrorf(file, "invalid value for key %q", "access_token_lifetime")
+		}
+		cfg.AccessTokenLifetime = lifetime
+	}
+	if !cfg.TokenRateLimitSet {
+		cfg.TokenRateLimit = 60
+	}
+	if cfg.TokenRateLimit < 1 || cfg.TokenRateLimit > 10000 {
+		return configErrorf(file, "invalid value for key %q", "token_rate_limit")
+	}
 	return nil
 }
 

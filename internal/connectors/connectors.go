@@ -50,9 +50,10 @@ var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE htm
 
 // Identity is a verified upstream identity.
 type Identity struct {
-	Issuer  string
-	Subject string
-	Claims  map[string]any
+	Issuer   string
+	Subject  string
+	AuthTime time.Time
+	Claims   map[string]any
 }
 
 // Connector starts upstream sign-in and finishes it with a verified identity.
@@ -108,7 +109,7 @@ type StateStore interface {
 
 // Completer finishes or fails a pending Poorter authorization.
 type Completer interface {
-	CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending oauth.PendingAuthorization, subject string)
+	CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending oauth.PendingAuthorization, subject string, authTime time.Time)
 	RedirectAuthorizationError(w http.ResponseWriter, pending oauth.PendingAuthorization, code, description string)
 }
 
@@ -213,22 +214,23 @@ func (h *Handler) BeginSignIn(w http.ResponseWriter, r *http.Request, pending oa
 	}
 	now := h.now()
 	rec := store.UpstreamState{
-		StateHash:      hashValue(started.State),
-		Connector:      conn.Name(),
-		CookieHash:     hashValue(started.CookieNonce),
-		PKCEVerifier:   started.PKCEVerifier,
-		Nonce:          started.Nonce,
-		ClientID:       pending.ClientID,
-		RedirectURI:    pending.RedirectURI,
-		ClientState:    pending.ClientState,
-		HasClientState: pending.HasState,
-		CodeChallenge:  pending.CodeChallenge,
-		Resource:       encodeResources(pending.Resources),
-		Scope:          pending.Scope,
-		ClientNonce:    pending.Nonce,
-		PreApproved:    pending.Client.PreApproved,
-		CreatedAt:      now,
-		ExpiresAt:      now.Add(stateLifetime),
+		StateHash:         hashValue(started.State),
+		Connector:         conn.Name(),
+		CookieHash:        hashValue(started.CookieNonce),
+		PKCEVerifier:      started.PKCEVerifier,
+		Nonce:             started.Nonce,
+		ClientID:          pending.ClientID,
+		RedirectURI:       pending.RedirectURI,
+		ClientState:       pending.ClientState,
+		HasClientState:    pending.HasState,
+		CodeChallenge:     pending.CodeChallenge,
+		Resource:          encodeResources(pending.Resources),
+		Scope:             pending.Scope,
+		ClientNonce:       pending.Nonce,
+		PreApproved:       pending.Client.PreApproved,
+		RedirectRequested: pending.RedirectRequested,
+		CreatedAt:         now,
+		ExpiresAt:         now.Add(stateLifetime),
 	}
 	if h.states == nil || h.states.InsertUpstreamState(r.Context(), rec) != nil {
 		writeErrorPage(w, http.StatusBadRequest)
@@ -332,7 +334,11 @@ func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Con
 		return
 	}
 	clearCookie(w)
-	h.completer.CompleteAuthorization(w, r, pending, BoundSubject(conn.Name(), identity.Issuer, identity.Subject))
+	authTime := identity.AuthTime
+	if authTime.IsZero() {
+		authTime = h.now()
+	}
+	h.completer.CompleteAuthorization(w, r, pending, BoundSubject(conn.Name(), identity.Issuer, identity.Subject), authTime)
 }
 
 func (h *Handler) checkCallbackIss(ctx context.Context, conn Connector, iss string, hasIss bool) error {
@@ -364,15 +370,16 @@ func (h *Handler) finishClientError(w http.ResponseWriter, pending oauth.Pending
 
 func pendingFromState(rec store.UpstreamState) oauth.PendingAuthorization {
 	return oauth.PendingAuthorization{
-		ClientID:      rec.ClientID,
-		RedirectURI:   rec.RedirectURI,
-		ClientState:   rec.ClientState,
-		HasState:      rec.HasClientState,
-		CodeChallenge: rec.CodeChallenge,
-		Resources:     decodeResources(rec.Resource),
-		Scope:         rec.Scope,
-		Nonce:         rec.ClientNonce,
-		Client:        clients.Client{ID: rec.ClientID, PreApproved: rec.PreApproved},
+		ClientID:          rec.ClientID,
+		RedirectURI:       rec.RedirectURI,
+		ClientState:       rec.ClientState,
+		HasState:          rec.HasClientState,
+		CodeChallenge:     rec.CodeChallenge,
+		Resources:         decodeResources(rec.Resource),
+		Scope:             rec.Scope,
+		Nonce:             rec.ClientNonce,
+		Client:            clients.Client{ID: rec.ClientID, PreApproved: rec.PreApproved},
+		RedirectRequested: rec.RedirectRequested,
 	}
 }
 

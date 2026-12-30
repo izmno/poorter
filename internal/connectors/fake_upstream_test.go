@@ -54,6 +54,7 @@ type fakeUpstream struct {
 	multiAud      bool
 	tokenAzp      string
 	emailVerified any
+	authTime      any
 	codes         map[string]issuedCode
 	lastAccess    string
 	lastIDToken   string
@@ -176,6 +177,7 @@ func (u *fakeUpstream) serveToken(w http.ResponseWriter, r *http.Request) {
 	multiAud := u.multiAud
 	azp := u.tokenAzp
 	emailVerified := u.emailVerified
+	authTime := u.authTime
 	u.mu.Unlock()
 
 	claims := map[string]any{
@@ -196,6 +198,9 @@ func (u *fakeUpstream) serveToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if emailVerified != nil {
 		claims["email_verified"] = emailVerified
+	}
+	if authTime != nil {
+		claims["auth_time"] = authTime
 	}
 	idToken := signRS256(u.t, u.key, u.kid, claims)
 	if wrongSig {

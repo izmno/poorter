@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS poorter_upstream_states (
 	scope TEXT NOT NULL,
 	client_nonce VARCHAR(512) NOT NULL,
 	pre_approved TINYINT NOT NULL,
+	redirect_uri_requested TINYINT NOT NULL,
 	created_at DATETIME(6) NOT NULL,
 	expires_at DATETIME(6) NOT NULL,
 	consumed_at DATETIME(6) NULL,

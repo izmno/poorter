@@ -242,6 +242,54 @@ func TestCONN04FinishReturnsVerifiedIdentity(t *testing.T) {
 	_ = cookie
 }
 
+func TestConnectorSignInStoresUpstreamAuthTime(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	authTime := env.clock.Now().Add(-3 * time.Minute).Unix()
+	env.up.mu.Lock()
+	env.up.authTime = authTime
+	env.up.mu.Unlock()
+	upstream, cookie, _ := env.startSignIn("xyz")
+	code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	rec := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), cookie)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback status = %d body %s", rec.Code, rec.Body.String())
+	}
+	stored, err := env.store.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 {
+		t.Fatalf("stored = %d", len(stored))
+	}
+	if stored[0].AuthTime.Unix() != authTime {
+		t.Fatalf("auth_time = %v, want %d", stored[0].AuthTime, authTime)
+	}
+	if stored[0].AuthTime.Equal(stored[0].IssuedAt) {
+		t.Fatal("auth_time fell back to the code issuance time")
+	}
+}
+
+func TestConnectorSignInUsesCallbackTimeWithoutAuthTime(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite)
+	verifiedAt := env.clock.Now()
+	upstream, cookie, _ := env.startSignIn("xyz")
+	code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+	rec := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), cookie)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback status = %d body %s", rec.Code, rec.Body.String())
+	}
+	stored, err := env.store.ListAuthorizationCodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored[0].AuthTime.Unix() != verifiedAt.Unix() {
+		t.Fatalf("auth_time = %v, want callback time %v", stored[0].AuthTime, verifiedAt)
+	}
+	if stored[0].AuthTime.IsZero() {
+		t.Fatal("auth_time was empty and would fall back to code issuance")
+	}
+}
+
 func TestBoundSubjectStableAndDistinct(t *testing.T) {
 	first := BoundSubject("corp", "https://idp.example.com", "u-123")
 	again := BoundSubject("corp", "https://idp.example.com", "u-123")
@@ -665,6 +713,13 @@ func TestMultiAudienceRequiresAzp(t *testing.T) {
 
 type fixedResolver struct {
 	client clients.Client
+}
+
+func (f fixedResolver) Resolve(_ context.Context, clientID string) (clients.Client, error) {
+	if clientID != f.client.ID {
+		return clients.Client{}, fmt.Errorf("unknown client")
+	}
+	return f.client, nil
 }
 
 func (f fixedResolver) Authorize(_ context.Context, clientID, redirectURI string) clients.AuthorizeResult {
