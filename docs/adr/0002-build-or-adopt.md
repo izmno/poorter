@@ -16,6 +16,8 @@ zitadel/oidc is Apache-2.0. luikyv/go-oidc is MIT. Both licences are compatible 
 
 Poorter implements the authorization server as fully own code.
 
+Own code keeps the protocol limited to the planned endpoints and keeps storage on the planned SQL interface. It lets Poorter enforce PKCE S256 for every client and revoke the grant when a refresh token is reused.
+
 ## Consequences
 
 The repository takes no dependency on zitadel/oidc or luikyv/go-oidc.

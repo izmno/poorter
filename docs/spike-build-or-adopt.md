@@ -16,7 +16,7 @@ Each candidate library was tried with a throwaway server. Each of those servers 
 
 The throwaway servers ran on 30 December 2026 with these sources:
 
-- zitadel/oidc v3.57.1, commit `5fb4d39`, licence Apache-2.0
+- zitadel/oidc v3.57.1, commit `1af5ae8`, licence Apache-2.0
 - luikyv/go-oidc v0.29.0, commit `0fd3299`, licence MIT
 - giantswarm/mcp-oauth commit `b288fa0`, licence Apache-2.0, read for SSRF and consent
 
