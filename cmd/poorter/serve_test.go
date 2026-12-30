@@ -92,6 +92,19 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	proc := startServe(t, cfg, dsn, testMasterKeyHex)
 	defer proc.stop()
 
+	health := getURL(t, "http://"+listen+"/healthz")
+	if health.status != http.StatusOK || strings.TrimSpace(health.body) != "ok" {
+		t.Fatalf("healthz status = %d body %q", health.status, health.body)
+	}
+	ready := getURL(t, "http://"+listen+"/readyz")
+	if ready.status != http.StatusOK || strings.TrimSpace(ready.body) != "ok" {
+		t.Fatalf("readyz status = %d body %q", ready.status, ready.body)
+	}
+	metrics := getURL(t, "http://"+listen+"/metrics")
+	if metrics.status != http.StatusOK || !strings.Contains(metrics.body, "poorter_token_errors_total") {
+		t.Fatalf("metrics status = %d body %q", metrics.status, metrics.body)
+	}
+
 	disc := getURL(t, "http://"+listen+"/.well-known/openid-configuration")
 	if disc.status != http.StatusOK {
 		t.Fatalf("discovery status = %d", disc.status)
