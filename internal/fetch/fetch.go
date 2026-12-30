@@ -169,7 +169,11 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 		return Result{}, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	safeURL, err := checkedRequestURL(u)
+	if err != nil {
+		return Result{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, safeURL, nil)
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %v", ErrInvalidURL, err)
 	}
@@ -384,6 +388,23 @@ func parseMetadataURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: dot segments", ErrInvalidURL)
 	}
 	return u, nil
+}
+
+func checkedRequestURL(u *url.URL) (string, error) {
+	if u == nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+		return "", fmt.Errorf("%w: scheme", ErrInvalidURL)
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && specialUse(ip) {
+		return "", fmt.Errorf("%w: %s", ErrSpecialUse, ip)
+	}
+	clean := &url.URL{
+		Scheme:   "https",
+		Host:     u.Host,
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		RawQuery: u.RawQuery,
+	}
+	return clean.String(), nil
 }
 
 func rawPathFromURL(rawURL string) string {

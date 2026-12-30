@@ -149,43 +149,44 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	if h.clients != nil {
 		resolved = h.clients.Authorize(r.Context(), clientID, redirectURI)
 	}
-	if resolved.ErrorPage || resolved.RedirectURI == "" || !safeClientRedirect(resolved.Client, resolved.RedirectURI) {
+	safeRedirect, ok := registeredRedirectTarget(resolved.Client, resolved.RedirectURI)
+	if resolved.ErrorPage || resolved.RedirectURI == "" || !ok {
 		writeErrorPage(w)
 		return
 	}
 
 	state, hasState := queryValue(query, "state")
 	if duplicatedOAuthParam(query) {
-		h.redirectError(w, r, resolved.RedirectURI, "invalid_request", "the request contains a repeated parameter", state, hasState)
+		h.redirectError(w, safeRedirect, "invalid_request", "the request contains a repeated parameter", state, hasState)
 		return
 	}
 
 	responseType, _ := queryValue(query, "response_type")
 	if responseType != "code" {
-		h.redirectError(w, r, resolved.RedirectURI, "unsupported_response_type", "response_type must be code", state, hasState)
+		h.redirectError(w, safeRedirect, "unsupported_response_type", "response_type must be code", state, hasState)
 		return
 	}
 
 	challenge, hasChallenge := queryValue(query, "code_challenge")
 	method, hasMethod := queryValue(query, "code_challenge_method")
 	if !hasChallenge || challenge == "" || !hasMethod || method != "S256" {
-		h.redirectError(w, r, resolved.RedirectURI, "invalid_request", "PKCE S256 is required", state, hasState)
+		h.redirectError(w, safeRedirect, "invalid_request", "PKCE S256 is required", state, hasState)
 		return
 	}
 	if !validCodeChallenge(challenge) {
-		h.redirectError(w, r, resolved.RedirectURI, "invalid_request", "code_challenge is malformed", state, hasState)
+		h.redirectError(w, safeRedirect, "invalid_request", "code_challenge is malformed", state, hasState)
 		return
 	}
 
 	scope, _ := queryValue(query, "scope")
 	scopes := splitScope(scope)
 	if unsupportedScope(scopes) {
-		h.redirectError(w, r, resolved.RedirectURI, "invalid_scope", "scope is not supported", state, hasState)
+		h.redirectError(w, safeRedirect, "invalid_scope", "scope is not supported", state, hasState)
 		return
 	}
 	nonce, hasNonce := queryValue(query, "nonce")
 	if containsScope(scopes, "openid") && (!hasNonce || nonce == "") {
-		h.redirectError(w, r, resolved.RedirectURI, "invalid_request", "nonce is required when scope includes openid", state, hasState)
+		h.redirectError(w, safeRedirect, "invalid_request", "nonce is required when scope includes openid", state, hasState)
 		return
 	}
 
@@ -206,7 +207,7 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeErrorPage(w)
 		return
 	}
-	h.redirectSuccess(w, r, resolved.RedirectURI, code, state, hasState)
+	h.redirectSuccess(w, safeRedirect, code, state, hasState)
 }
 
 func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge, resource, scope, nonce, subject string) (string, error) {
@@ -250,7 +251,7 @@ func (h *Handler) randomCode() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-func (h *Handler) redirectError(w http.ResponseWriter, r *http.Request, redirectURI, code, description, state string, hasState bool) {
+func (h *Handler) redirectError(w http.ResponseWriter, redirectURI, code, description, state string, hasState bool) {
 	params := url.Values{}
 	params.Set("error", code)
 	params.Set("error_description", description)
@@ -258,26 +259,27 @@ func (h *Handler) redirectError(w http.ResponseWriter, r *http.Request, redirect
 		params.Set("state", state)
 	}
 	params.Set("iss", h.issuer)
-	writeSafeRedirect(w, r, redirectURI, params)
+	writeSafeRedirect(w, redirectURI, params)
 }
 
-func (h *Handler) redirectSuccess(w http.ResponseWriter, r *http.Request, redirectURI, code, state string, hasState bool) {
+func (h *Handler) redirectSuccess(w http.ResponseWriter, redirectURI, code, state string, hasState bool) {
 	params := url.Values{}
 	params.Set("code", code)
 	if hasState {
 		params.Set("state", state)
 	}
 	params.Set("iss", h.issuer)
-	writeSafeRedirect(w, r, redirectURI, params)
+	writeSafeRedirect(w, redirectURI, params)
 }
 
-func writeSafeRedirect(w http.ResponseWriter, r *http.Request, redirectURI string, params url.Values) {
+func writeSafeRedirect(w http.ResponseWriter, redirectURI string, params url.Values) {
 	target, ok := rebuiltRedirect(redirectURI, params)
 	if !ok {
 		writeErrorPage(w)
 		return
 	}
-	http.Redirect(w, r, target, http.StatusFound)
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusFound)
 }
 
 func rebuiltRedirect(redirectURI string, params url.Values) (string, bool) {
@@ -304,27 +306,67 @@ func rebuiltRedirect(redirectURI string, params url.Values) (string, bool) {
 	return appendQuery(clean.String(), params), true
 }
 
-func safeClientRedirect(client clients.Client, redirectURI string) bool {
-	if err := clients.ValidateRedirectURI(redirectURI); err != nil {
-		return false
-	}
-	if !client.AllowsRedirectURI(redirectURI) {
-		return false
-	}
-	requested, err := url.Parse(redirectURI)
-	if err != nil {
-		return false
+func registeredRedirectTarget(client clients.Client, requested string) (string, bool) {
+	if requested == "" {
+		return "", false
 	}
 	for _, registered := range client.RedirectURIs {
-		reg, err := url.Parse(registered)
-		if err != nil {
-			continue
-		}
-		if strings.EqualFold(reg.Hostname(), requested.Hostname()) {
-			return true
+		if registered == requested && clients.ValidateRedirectURI(registered) == nil {
+			return registered, true
 		}
 	}
-	return false
+	for _, registered := range client.RedirectURIs {
+		if !clients.MatchRedirectURI(registered, requested) {
+			continue
+		}
+		target, ok := loopbackRedirectTarget(registered, requested)
+		if ok {
+			return target, true
+		}
+	}
+	return "", false
+}
+
+func loopbackRedirectTarget(registered, requested string) (string, bool) {
+	ru, err := url.Parse(registered)
+	if err != nil {
+		return "", false
+	}
+	qu, err := url.Parse(requested)
+	if err != nil {
+		return "", false
+	}
+	if ru.Scheme != "http" || qu.Scheme != "http" {
+		return "", false
+	}
+	if !clients.IsLoopbackHost(ru.Hostname()) || ru.Hostname() != qu.Hostname() {
+		return "", false
+	}
+	host := ru.Hostname()
+	port := qu.Port()
+	if port == "" {
+		port = ru.Port()
+	}
+	if port != "" {
+		if ru.Hostname() == "::1" {
+			host = "[::1]:" + port
+		} else {
+			host = ru.Hostname() + ":" + port
+		}
+	} else if ru.Hostname() == "::1" {
+		host = "[::1]"
+	}
+	out := &url.URL{
+		Scheme:   "http",
+		Host:     host,
+		Path:     ru.Path,
+		RawPath:  ru.RawPath,
+		RawQuery: ru.RawQuery,
+	}
+	if err := clients.ValidateRedirectURI(out.String()); err != nil {
+		return "", false
+	}
+	return out.String(), true
 }
 
 // HashCode returns the stored hash of an authorization code.
