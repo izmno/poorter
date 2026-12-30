@@ -120,6 +120,20 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	if body["issuer"] != "https://auth.example.com" {
 		t.Fatalf("issuer = %v", body["issuer"])
 	}
+	if body["authorization_endpoint"] != "https://auth.example.com/authorize" {
+		t.Fatalf("authorization_endpoint = %v", body["authorization_endpoint"])
+	}
+	if got, _ := body["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
+		t.Fatalf("response_types_supported = %v", body["response_types_supported"])
+	}
+
+	unknown := getURL(t, "http://"+listen+"/authorize?response_type=code&client_id=ghost&redirect_uri=https://app.example.com/callback&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+	if unknown.status != http.StatusBadRequest {
+		t.Fatalf("unknown client status = %d", unknown.status)
+	}
+	if unknown.header.Get("Location") != "" {
+		t.Fatalf("unknown client redirected to %q", unknown.header.Get("Location"))
+	}
 
 	meta := getURL(t, "http://"+listen+"/.well-known/oauth-authorization-server")
 	if meta.status != http.StatusOK {
@@ -131,6 +145,12 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	}
 	if metaBody["issuer"] != "https://auth.example.com" {
 		t.Fatalf("metadata issuer = %v", metaBody["issuer"])
+	}
+	if metaBody["authorization_endpoint"] != "https://auth.example.com/authorize" {
+		t.Fatalf("metadata authorization_endpoint = %v", metaBody["authorization_endpoint"])
+	}
+	if got, _ := metaBody["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
+		t.Fatalf("metadata response_types_supported = %v", metaBody["response_types_supported"])
 	}
 
 	jwks := getURL(t, "http://"+listen+"/jwks")

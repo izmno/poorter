@@ -1,0 +1,634 @@
+// Package oauth serves the authorization endpoint, issues single-use PKCE
+// authorization codes, and records those codes as hashes.
+package oauth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"html/template"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/fetch"
+	"github.com/izmno/poorter/internal/store"
+)
+
+const (
+	authorizePath    = "/authorize"
+	codeLifetime     = 60 * time.Second
+	codeBytes        = 32
+	maxNonceChars    = 512
+	maxResourceBytes = 2048
+
+	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+
+var allowedScopes = map[string]struct{}{
+	"openid":         {},
+	"profile":        {},
+	"email":          {},
+	"offline_access": {},
+}
+
+var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Authorization error</title>
+</head>
+<body>
+<p>The authorization request cannot be completed.</p>
+</body>
+</html>
+`))
+
+// CodeStore persists hashed authorization codes.
+type CodeStore interface {
+	InsertAuthorizationCode(ctx context.Context, rec store.AuthorizationCode) error
+	ConsumeAuthorizationCode(ctx context.Context, codeHash string, now time.Time) (store.AuthorizationCode, error)
+}
+
+// ClientResolver resolves a client and validates the redirect URI.
+type ClientResolver interface {
+	Authorize(ctx context.Context, clientID, redirectURI string) clients.AuthorizeResult
+}
+
+// SignInResult is the authenticated subject after a successful sign-in.
+type SignInResult struct {
+	Subject string
+}
+
+// SignInFunc completes the upstream sign-in step. A nil function means
+// sign-in is not available yet, and a validated request cannot complete.
+//
+// Code issuance currently has no consent gate. Do not wire this hook in
+// serve until consent lands.
+type SignInFunc func(ctx context.Context, r *http.Request) (SignInResult, error)
+
+// AllowResourceFunc reports whether a syntactically valid resource URI is
+// allowed. A nil function means syntactic checks only.
+type AllowResourceFunc func(resource string) bool
+
+// Options configures the authorization handler.
+type Options struct {
+	Issuer        string
+	Clients       ClientResolver
+	Codes         CodeStore
+	SignIn        SignInFunc
+	AllowResource AllowResourceFunc
+	Now           func() time.Time
+	RandRead      func([]byte) (int, error)
+}
+
+// Handler serves GET /authorize.
+type Handler struct {
+	issuer        string
+	clients       ClientResolver
+	codes         CodeStore
+	signIn        SignInFunc
+	allowResource AllowResourceFunc
+	now           func() time.Time
+	randRead      func([]byte) (int, error)
+	mux           *http.ServeMux
+}
+
+// New returns an authorization handler for the configured issuer.
+func New(opts Options) *Handler {
+	now := opts.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	randRead := opts.RandRead
+	if randRead == nil {
+		randRead = rand.Read
+	}
+	h := &Handler{
+		issuer:        strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
+		clients:       opts.Clients,
+		codes:         opts.Codes,
+		signIn:        opts.SignIn,
+		allowResource: opts.AllowResource,
+		now:           now,
+		randRead:      randRead,
+		mux:           http.NewServeMux(),
+	}
+	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
+	if prefix := issuerPath(h.issuer); prefix != "" {
+		h.mux.HandleFunc(prefix+authorizePath, h.serveAuthorize)
+	}
+	return h
+}
+
+// ServeHTTP writes an authorization response or an error page.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.isAuthorizePath(r.URL.Path) && r.Method != http.MethodGet {
+		setAuthorizeHeaders(w)
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	h.mux.ServeHTTP(w, r)
+}
+
+func (h *Handler) isAuthorizePath(path string) bool {
+	if path == authorizePath {
+		return true
+	}
+	prefix := issuerPath(h.issuer)
+	return prefix != "" && path == prefix+authorizePath
+}
+
+func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
+	setAuthorizeHeaders(w)
+	query := r.URL.Query()
+	clientID := firstQuery(query, "client_id")
+	redirectURI := firstQuery(query, "redirect_uri")
+	if clients.IsCIMDClientID(clientID) {
+		if err := fetch.CheckURL(clientID); err != nil {
+			writeErrorPage(w)
+			return
+		}
+		if !isValidRedirectURI(redirectURI) && redirectURI != "" {
+			writeErrorPage(w)
+			return
+		}
+	}
+
+	resolved := clients.AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
+	if h.clients != nil {
+		resolved = h.clients.Authorize(r.Context(), clientID, redirectURI)
+	}
+	safeRedirect, ok := registeredRedirectTarget(resolved.Client, resolved.RedirectURI)
+	if resolved.ErrorPage || resolved.RedirectURI == "" || !ok || !isValidRedirectURI(safeRedirect) {
+		writeErrorPage(w)
+		return
+	}
+
+	state, hasState := queryValue(query, "state")
+	if duplicatedOAuthParam(query) {
+		h.redirectError(w, safeRedirect, "invalid_request", "the request contains a repeated parameter", state, hasState)
+		return
+	}
+
+	responseType, _ := queryValue(query, "response_type")
+	if responseType != "code" {
+		h.redirectError(w, safeRedirect, "unsupported_response_type", "response_type must be code", state, hasState)
+		return
+	}
+	if mode, hasMode := queryValue(query, "response_mode"); hasMode && mode != "query" {
+		h.redirectError(w, safeRedirect, "invalid_request", "response_mode must be query", state, hasState)
+		return
+	}
+
+	challenge, hasChallenge := queryValue(query, "code_challenge")
+	method, hasMethod := queryValue(query, "code_challenge_method")
+	if !hasChallenge || challenge == "" || !hasMethod || method != "S256" {
+		h.redirectError(w, safeRedirect, "invalid_request", "PKCE S256 is required", state, hasState)
+		return
+	}
+	if !validCodeChallenge(challenge) {
+		h.redirectError(w, safeRedirect, "invalid_request", "code_challenge is malformed", state, hasState)
+		return
+	}
+
+	scope, _ := queryValue(query, "scope")
+	scopes := splitScope(scope)
+	if unsupportedScope(scopes) {
+		h.redirectError(w, safeRedirect, "invalid_scope", "scope is not supported", state, hasState)
+		return
+	}
+	nonce, hasNonce := queryValue(query, "nonce")
+	if containsScope(scopes, "openid") && (!hasNonce || nonce == "") {
+		h.redirectError(w, safeRedirect, "invalid_request", "nonce is required when scope includes openid", state, hasState)
+		return
+	}
+	if hasNonce && utf8.RuneCountInString(nonce) > maxNonceChars {
+		h.redirectError(w, safeRedirect, "invalid_request", "nonce is too long", state, hasState)
+		return
+	}
+
+	resources, ok := h.normalizeResources(query["resource"])
+	if !ok {
+		h.redirectError(w, safeRedirect, "invalid_target", "resource is invalid", state, hasState)
+		return
+	}
+
+	if h.signIn == nil {
+		writeErrorPage(w)
+		return
+	}
+	result, err := h.signIn(r.Context(), r)
+	if err != nil || strings.TrimSpace(result.Subject) == "" {
+		writeErrorPage(w)
+		return
+	}
+
+	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject)
+	if err != nil {
+		writeErrorPage(w)
+		return
+	}
+	h.redirectSuccess(w, safeRedirect, code, state, hasState)
+}
+
+func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string) (string, error) {
+	if h.codes == nil {
+		return "", errStoreUnavailable
+	}
+	now := h.now()
+	for attempt := 0; attempt < 5; attempt++ {
+		code, err := h.randomCode()
+		if err != nil {
+			return "", err
+		}
+		rec := store.AuthorizationCode{
+			CodeHash:      HashCode(code),
+			ClientID:      resolved.Client.ID,
+			RedirectURI:   resolved.RedirectURI,
+			CodeChallenge: challenge,
+			Resource:      encodeResources(resources),
+			Scope:         scope,
+			Nonce:         nonce,
+			Subject:       subject,
+			IssuedAt:      now,
+			ExpiresAt:     now.Add(codeLifetime),
+		}
+		if err := h.codes.InsertAuthorizationCode(ctx, rec); err != nil {
+			if uniqueConflict(err) {
+				continue
+			}
+			return "", err
+		}
+		return code, nil
+	}
+	return "", errCodeCollision
+}
+
+func (h *Handler) randomCode() (string, error) {
+	buf := make([]byte, codeBytes)
+	if _, err := h.randRead(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func (h *Handler) redirectError(w http.ResponseWriter, redirectURI, code, description, state string, hasState bool) {
+	params := url.Values{}
+	params.Set("error", code)
+	params.Set("error_description", description)
+	if hasState {
+		params.Set("state", state)
+	}
+	params.Set("iss", h.issuer)
+	writeSafeRedirect(w, redirectURI, params)
+}
+
+func (h *Handler) redirectSuccess(w http.ResponseWriter, redirectURI, code, state string, hasState bool) {
+	params := url.Values{}
+	params.Set("code", code)
+	if hasState {
+		params.Set("state", state)
+	}
+	params.Set("iss", h.issuer)
+	writeSafeRedirect(w, redirectURI, params)
+}
+
+func writeSafeRedirect(w http.ResponseWriter, redirectURI string, params url.Values) {
+	if !isValidRedirectURI(redirectURI) {
+		writeErrorPage(w)
+		return
+	}
+	target, ok := rebuiltRedirect(redirectURI, params)
+	if !ok || !isValidRedirectURI(target) {
+		writeErrorPage(w)
+		return
+	}
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusFound)
+}
+
+func isValidRedirectURI(redirectURI string) bool {
+	return clients.ValidateRedirectURI(redirectURI) == nil
+}
+
+func rebuiltRedirect(redirectURI string, params url.Values) (string, bool) {
+	if err := clients.ValidateRedirectURI(redirectURI); err != nil {
+		return "", false
+	}
+	u, err := url.Parse(redirectURI)
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return "", false
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return "", false
+	}
+	if u.Scheme == "http" && !clients.IsLoopbackHost(u.Hostname()) {
+		return "", false
+	}
+	clean := &url.URL{
+		Scheme:   u.Scheme,
+		Host:     u.Host,
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		RawQuery: u.RawQuery,
+	}
+	return appendQuery(clean.String(), params), true
+}
+
+func registeredRedirectTarget(client clients.Client, requested string) (string, bool) {
+	if requested == "" {
+		return "", false
+	}
+	for _, registered := range client.RedirectURIs {
+		if registered == requested && clients.ValidateRedirectURI(registered) == nil {
+			return registered, true
+		}
+	}
+	for _, registered := range client.RedirectURIs {
+		if !clients.MatchRedirectURI(registered, requested) {
+			continue
+		}
+		target, ok := loopbackRedirectTarget(registered, requested)
+		if ok {
+			return target, true
+		}
+	}
+	return "", false
+}
+
+func loopbackRedirectTarget(registered, requested string) (string, bool) {
+	ru, err := url.Parse(registered)
+	if err != nil {
+		return "", false
+	}
+	qu, err := url.Parse(requested)
+	if err != nil {
+		return "", false
+	}
+	if ru.Scheme != "http" || qu.Scheme != "http" {
+		return "", false
+	}
+	if !clients.IsLoopbackHost(ru.Hostname()) || ru.Hostname() != qu.Hostname() {
+		return "", false
+	}
+	host := ru.Hostname()
+	port := qu.Port()
+	if port == "" {
+		port = ru.Port()
+	}
+	if port != "" {
+		if ru.Hostname() == "::1" {
+			host = "[::1]:" + port
+		} else {
+			host = ru.Hostname() + ":" + port
+		}
+	} else if ru.Hostname() == "::1" {
+		host = "[::1]"
+	}
+	out := &url.URL{
+		Scheme:   "http",
+		Host:     host,
+		Path:     ru.Path,
+		RawPath:  ru.RawPath,
+		RawQuery: ru.RawQuery,
+	}
+	if err := clients.ValidateRedirectURI(out.String()); err != nil {
+		return "", false
+	}
+	return out.String(), true
+}
+
+// HashCode returns the stored hash of an authorization code.
+func HashCode(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return hex.EncodeToString(sum[:])
+}
+
+// Consume looks up a presented code by hash and consumes it once.
+func Consume(ctx context.Context, codes CodeStore, code string, now time.Time) (store.AuthorizationCode, error) {
+	if codes == nil {
+		return store.AuthorizationCode{}, errStoreUnavailable
+	}
+	return codes.ConsumeAuthorizationCode(ctx, HashCode(code), now)
+}
+
+func writeErrorPage(w http.ResponseWriter) {
+	setAuthorizeHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = errorPageTemplate.Execute(w, nil)
+}
+
+func setAuthorizeHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", errorPageCSP)
+	w.Header().Set("Referrer-Policy", "no-referrer")
+}
+
+func appendQuery(raw string, params url.Values) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	q := u.Query()
+	for key, values := range params {
+		if len(values) == 0 {
+			continue
+		}
+		q.Set(key, values[0])
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func firstQuery(query url.Values, key string) string {
+	values := query[key]
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
+func queryValue(query url.Values, key string) (string, bool) {
+	values, ok := query[key]
+	if !ok || len(values) == 0 {
+		return "", false
+	}
+	return values[0], true
+}
+
+func duplicatedOAuthParam(query url.Values) bool {
+	for _, key := range []string{
+		"response_type", "client_id", "redirect_uri", "scope", "state",
+		"code_challenge", "code_challenge_method", "nonce", "response_mode",
+	} {
+		if len(query[key]) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func validCodeChallenge(challenge string) bool {
+	if len(challenge) != 43 {
+		return false
+	}
+	for i := 0; i < len(challenge); i++ {
+		if !pkceBase64URL(challenge[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func pkceBase64URL(c byte) bool {
+	return c >= 'A' && c <= 'Z' ||
+		c >= 'a' && c <= 'z' ||
+		c >= '0' && c <= '9' ||
+		c == '-' || c == '_'
+}
+
+func splitScope(scope string) []string {
+	if strings.TrimSpace(scope) == "" {
+		return nil
+	}
+	return strings.Fields(scope)
+}
+
+func unsupportedScope(scopes []string) bool {
+	for _, scope := range scopes {
+		if _, ok := allowedScopes[scope]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func containsScope(scopes []string, want string) bool {
+	for _, scope := range scopes {
+		if scope == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) normalizeResources(values []string) ([]string, bool) {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, value := range values {
+		normalized, ok := normalizeResource(value)
+		if !ok {
+			return nil, false
+		}
+		if h.allowResource != nil && !h.allowResource(normalized) {
+			return nil, false
+		}
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out, true
+}
+
+func normalizeResource(raw string) (string, bool) {
+	if raw == "" || len(raw) > maxResourceBytes || strings.Contains(raw, "#") {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" || u.Opaque != "" {
+		return "", false
+	}
+	if u.User != nil || u.Fragment != "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+	case "http":
+		if !clients.IsLoopbackHost(u.Hostname()) {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	clean := &url.URL{
+		Scheme:   scheme,
+		Host:     strings.ToLower(u.Host),
+		Path:     u.Path,
+		RawPath:  u.RawPath,
+		RawQuery: u.RawQuery,
+	}
+	normalized := clean.String()
+	if normalized == "" || len(normalized) > maxResourceBytes {
+		return "", false
+	}
+	return normalized, true
+}
+
+func encodeResources(resources []string) string {
+	if len(resources) == 0 {
+		return "[]"
+	}
+	body, err := json.Marshal(resources)
+	if err != nil {
+		return "[]"
+	}
+	return string(body)
+}
+
+// DecodeResources returns the normalised resource list stored with a code.
+func DecodeResources(stored string) []string {
+	if strings.TrimSpace(stored) == "" {
+		return nil
+	}
+	var resources []string
+	if err := json.Unmarshal([]byte(stored), &resources); err != nil {
+		return nil
+	}
+	return resources
+}
+
+func issuerPath(issuer string) string {
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+	if path == "" || path == "/" {
+		return ""
+	}
+	return path
+}
+
+func uniqueConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "constraint failed")
+}
+
+type constError string
+
+func (e constError) Error() string { return string(e) }
+
+const (
+	errStoreUnavailable constError = "authorization code store unavailable"
+	errCodeCollision    constError = "cannot issue authorization code"
+)

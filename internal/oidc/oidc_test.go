@@ -485,6 +485,33 @@ func newOIDCMySQLDatabase(t *testing.T) string {
 	return strings.TrimRight(adminDSN, "/") + "/" + name
 }
 
+func TestDiscoveryAuthorizationEndpoint(t *testing.T) {
+	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
+	if err := h.Register(Endpoint{
+		Kind:          Authorization,
+		Path:          "/authorize",
+		Handler:       http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		ResponseTypes: []string{"code"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{discoveryPath, metadataPath} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = "evil.example.com"
+		h.ServeHTTP(rec, req)
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["authorization_endpoint"] != testIssuer+"/authorize" {
+			t.Fatalf("%s authorization_endpoint = %v", path, body["authorization_endpoint"])
+		}
+		assertStringList(t, body["response_types_supported"], []string{"code"})
+		assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
+	}
+}
+
 func TestDiscoveryRepeatedGETIsStable(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
 	first := httptest.NewRecorder()

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/izmno/poorter/internal/keys"
+	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
 )
@@ -76,11 +77,12 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	if addr == "" {
 		addr = defaultListen
 	}
-	handler := newServeHandler(oidc.New(oidc.Options{
-		Issuer:      cfg.Issuer,
-		Keys:        db,
-		CORSOrigins: cfg.CORS.AllowedOrigins,
-	}), db, cfg.Keys.MasterKey, newMetrics())
+	protocol, err := protocolHandler(cfg, db)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "serve: cannot register authorization endpoint")
+		return 1
+	}
+	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, newMetrics())
 	server := newHTTPServer(addr, handler)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -119,6 +121,28 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 		}
 		return 0
 	}
+}
+
+func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
+	oidcHandler := oidc.New(oidc.Options{
+		Issuer:      cfg.Issuer,
+		Keys:        db,
+		CORSOrigins: cfg.CORS.AllowedOrigins,
+	})
+	oauthHandler := oauth.New(oauth.Options{
+		Issuer:  cfg.Issuer,
+		Clients: cfg.Resolver,
+		Codes:   db,
+	})
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:          oidc.Authorization,
+		Path:          "/authorize",
+		Handler:       oauthHandler,
+		ResponseTypes: []string{"code"},
+	}); err != nil {
+		return nil, err
+	}
+	return oidcHandler, nil
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
