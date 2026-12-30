@@ -59,6 +59,21 @@ func TestLoadConfigRejectsAlphanumericLiteralSecret(t *testing.T) {
 	if !strings.Contains(err.Error(), "master_key_env") {
 		t.Fatalf("error = %v, want config key", err)
 	}
+	if !strings.Contains(err.Error(), "environment variable name") {
+		t.Fatalf("error = %v, want environment variable name refusal", err)
+	}
+}
+
+func TestValidEnvName(t *testing.T) {
+	if !validEnvName("POORTER_MASTER_KEY") {
+		t.Fatal("POORTER_MASTER_KEY should be a valid environment variable name")
+	}
+	if validEnvName("SuperSecretValue") {
+		t.Fatal("SuperSecretValue should not be a valid environment variable name")
+	}
+	if validEnvName("POORTER_" + strings.Repeat("A", 64)) {
+		t.Fatal("environment variable names longer than 64 characters should be refused")
+	}
 }
 
 func TestLoadConfigEmptyFileHasNoKeys(t *testing.T) {
@@ -72,6 +87,31 @@ func TestLoadConfigEmptyFileHasNoKeys(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "issuer") {
 		t.Fatalf("empty file error = %v, want missing required key", err)
+	}
+}
+
+func TestValidateHTTPSURLSharedHelper(t *testing.T) {
+	valid := []string{
+		"https://auth.example.com",
+		"https://auth.example.com/poorter",
+	}
+	for _, value := range valid {
+		if err := validateHTTPSURL("poorter.yaml", "issuer", value); err != nil {
+			t.Errorf("valid issuer %q was refused: %v", value, err)
+		}
+	}
+	invalid := []string{
+		"http://auth.example.com",
+		"not-a-url",
+		"https://",
+		"https://user:pass@auth.example.com",
+		"https://auth.example.com?x=1",
+		"https://auth.example.com#frag",
+	}
+	for _, value := range invalid {
+		if err := validateHTTPSURL("poorter.yaml", "connectors[0].issuer", value); err == nil {
+			t.Errorf("invalid issuer %q was accepted", value)
+		}
 	}
 }
 

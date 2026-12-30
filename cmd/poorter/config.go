@@ -14,7 +14,9 @@ import (
 
 const maxConfigBytes = 1 << 20 // 1 MiB
 
-var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+const maxEnvNameBytes = 64
+
+var envNamePattern = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$`)
 
 type fieldKind int
 
@@ -97,7 +99,7 @@ var clientFields = map[string]fieldSpec{
 
 var connectorFields = map[string]fieldSpec{
 	"name":              {kind: kindString},
-	"issuer":            {kind: kindString},
+	"issuer":            {kind: kindHTTPSURL},
 	"client_id":         {kind: kindString},
 	"client_secret_env": {kind: kindSecret},
 	"scopes":            {kind: kindStringList},
@@ -137,17 +139,11 @@ func LoadConfig(path string, lookup envLookup) (*Config, error) {
 }
 
 func readConfigFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, configErrorf(path, "no such file")
 		}
-		return nil, configErrorf(path, "cannot read file")
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
 		return nil, configErrorf(path, "cannot read file")
 	}
 	if !info.Mode().IsRegular() {
@@ -156,6 +152,15 @@ func readConfigFile(path string) ([]byte, error) {
 	if info.Size() > maxConfigBytes {
 		return nil, configErrorf(path, "file exceeds size limit")
 	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, configErrorf(path, "no such file")
+		}
+		return nil, configErrorf(path, "cannot read file")
+	}
+	defer func() { _ = f.Close() }()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
@@ -307,8 +312,8 @@ func validateValue(file, path string, node *yaml.Node, spec fieldSpec) (any, err
 		if err != nil {
 			return nil, err
 		}
-		if !envNamePattern.MatchString(s) {
-			return nil, configErrorf(file, "key %q is not a valid environment variable reference", path)
+		if !validEnvName(s) {
+			return nil, configErrorf(file, "key %q must reference an environment variable name", path)
 		}
 		return s, nil
 	case kindEnum:
@@ -497,14 +502,21 @@ func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
 func readSecret(file, key, envName string, lookup envLookup) (string, error) {
 	value, ok := lookup(envName)
 	if !ok || value == "" {
-		return "", configErrorf(file, "key %q names an unset or empty environment variable", key)
+		return "", configErrorf(file, "key %q names unset or empty environment variable %q", key, envName)
 	}
 	return value, nil
+}
+
+func validEnvName(name string) bool {
+	return len(name) <= maxEnvNameBytes && envNamePattern.MatchString(name)
 }
 
 func validateHTTPSURL(file, path, value string) error {
 	u, err := url.Parse(value)
 	if err != nil || !u.IsAbs() || u.Scheme != "https" || u.Host == "" {
+		return configErrorf(file, "invalid value for key %q", path)
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(value, "#") {
 		return configErrorf(file, "invalid value for key %q", path)
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -247,8 +248,8 @@ func TestMissingSecretEnvRefused(t *testing.T) {
 	if !strings.Contains(got.stderr, "master_key_env") {
 		t.Fatalf("stderr = %q, want config key", got.stderr)
 	}
-	if strings.Contains(got.stdout+got.stderr, "POORTER_TEST_SECRET") {
-		t.Fatal("output contained the configured secret-reference value")
+	if !strings.Contains(got.stderr, "POORTER_TEST_SECRET") {
+		t.Fatalf("stderr = %q, want environment variable name", got.stderr)
 	}
 
 	cmd := exec.Command(poorterBin, "check-config", "--config", path)
@@ -259,11 +260,8 @@ func TestMissingSecretEnvRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected non-zero exit for unset secret env")
 	}
-	if !strings.Contains(stderr.String(), "master_key_env") {
-		t.Fatalf("stderr = %q, want config key", stderr.String())
-	}
-	if strings.Contains(stderr.String(), "POORTER_TEST_SECRET") {
-		t.Fatal("output contained the configured secret-reference value")
+	if !strings.Contains(stderr.String(), "master_key_env") || !strings.Contains(stderr.String(), "POORTER_TEST_SECRET") {
+		t.Fatalf("stderr = %q, want key and variable", stderr.String())
 	}
 }
 
@@ -288,8 +286,33 @@ func TestAlphanumericLiteralSecretRefusedWithoutPrintingValue(t *testing.T) {
 	if !strings.Contains(got.stderr, "master_key_env") {
 		t.Fatalf("stderr = %q, want secret key name", got.stderr)
 	}
+	if !strings.Contains(got.stderr, "environment variable name") {
+		t.Fatalf("stderr = %q, want environment variable name refusal", got.stderr)
+	}
 	if strings.Contains(got.stdout+got.stderr, "SuperSecretValue") {
 		t.Fatal("output contained the configured secret-reference value")
+	}
+}
+
+func TestNamedPipeRefusedWithoutHanging(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.pipe")
+	if err := syscall.Mkfifo(path, 0o644); err != nil {
+		t.Skip("named pipes are not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, poorterBin, "check-config", "--config", path)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatal("check-config hung on a named pipe")
+	}
+	if err == nil {
+		t.Fatal("expected non-zero exit")
+	}
+	if !strings.Contains(stderr.String(), path) {
+		t.Fatalf("stderr = %q, want file name", stderr.String())
 	}
 }
 
@@ -312,6 +335,58 @@ func TestNonURLIssuerRefused(t *testing.T) {
 	}
 	if !strings.Contains(got.stderr, "issuer") {
 		t.Fatalf("stderr = %q, want key issuer", got.stderr)
+	}
+}
+
+func TestConnectorIssuerMustBeHTTPSURL(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{name: "http", yaml: "issuer: https://auth.example.com\nconnectors:\n  - issuer: http://idp.example.com\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+		{name: "not-a-url", yaml: "issuer: https://auth.example.com\nconnectors:\n  - issuer: not-a-url\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, "connector-issuer.yaml", tc.yaml)
+			got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+			if got.code == 0 {
+				t.Fatal("expected non-zero exit")
+			}
+			if !strings.Contains(got.stderr, "connectors[0].issuer") {
+				t.Fatalf("stderr = %q, want key connectors[0].issuer", got.stderr)
+			}
+		})
+	}
+}
+
+func TestIssuerRefusesUserinfoQueryAndFragment(t *testing.T) {
+	cases := []struct {
+		name string
+		key  string
+		yaml string
+	}{
+		{name: "root-userinfo", key: "issuer", yaml: "issuer: https://user:pass@auth.example.com\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+		{name: "root-query", key: "issuer", yaml: "issuer: https://auth.example.com?x=1\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+		{name: "root-fragment", key: "issuer", yaml: "issuer: https://auth.example.com#frag\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+		{name: "connector-userinfo", key: "connectors[0].issuer", yaml: "issuer: https://auth.example.com\nconnectors:\n  - issuer: https://user:pass@idp.example.com\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+		{name: "connector-query", key: "connectors[0].issuer", yaml: "issuer: https://auth.example.com\nconnectors:\n  - issuer: https://idp.example.com?x=1\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+		{name: "connector-fragment", key: "connectors[0].issuer", yaml: "issuer: https://auth.example.com\nconnectors:\n  - issuer: https://idp.example.com#frag\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, "issuer-parts.yaml", tc.yaml)
+			got := runBin(t, []string{"POORTER_MASTER_KEY=master-value"}, "check-config", "--config", path)
+			if got.code == 0 {
+				t.Fatal("expected non-zero exit")
+			}
+			if !strings.Contains(got.stderr, tc.key) {
+				t.Fatalf("stderr = %q, want key %s", got.stderr, tc.key)
+			}
+			if strings.Contains(got.stdout+got.stderr, "user:pass") {
+				t.Fatal("output contained URL userinfo")
+			}
+		})
 	}
 }
 
