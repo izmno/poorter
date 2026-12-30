@@ -148,15 +148,13 @@ func (r *Resolver) resolveCIMD(ctx context.Context, clientID string) (Client, er
 		}
 	}
 
-	lifetime, cacheable := cacheFromHeader(result.Header)
-	if cacheable {
-		r.cache.put(cacheEntry{
-			key:       clientID,
-			client:    client,
-			fetchedAt: now,
-			expiresAt: now.Add(lifetime),
-		})
-	}
+	lifetime := lifetimeFromHeader(result.Header)
+	r.cache.put(cacheEntry{
+		key:       clientID,
+		client:    client,
+		fetchedAt: now,
+		expiresAt: now.Add(lifetime),
+	})
 	return cloneClient(client), nil
 }
 
@@ -173,39 +171,33 @@ func intersectRedirects(document, allowed []string) []string {
 	return out
 }
 
-func cacheFromHeader(header http.Header) (time.Duration, bool) {
+func lifetimeFromHeader(header http.Header) time.Duration {
 	if header == nil {
-		return minCacheLifetime, true
+		return minCacheLifetime
 	}
 	values := header.Values("Cache-Control")
 	if len(values) == 0 {
-		return minCacheLifetime, true
+		return minCacheLifetime
 	}
-	lifetime := minCacheLifetime
-	hasMaxAge := false
 	for _, raw := range values {
 		for _, part := range strings.Split(raw, ",") {
 			part = strings.TrimSpace(part)
-			if part == "" {
+			key, value, ok := strings.Cut(part, "=")
+			if !ok {
 				continue
 			}
-			key, value, hasValue := strings.Cut(part, "=")
-			name := strings.ToLower(strings.TrimSpace(key))
-			if name == "no-store" || name == "no-cache" {
-				return 0, false
-			}
-			if name != "max-age" || !hasValue || hasMaxAge {
+			if !strings.EqualFold(strings.TrimSpace(key), "max-age") {
 				continue
 			}
-			seconds, err := strconv.Atoi(strings.Trim(strings.TrimSpace(value), `"`))
+			value = strings.Trim(strings.TrimSpace(value), `"`)
+			seconds, err := strconv.Atoi(value)
 			if err != nil {
-				return minCacheLifetime, true
+				return minCacheLifetime
 			}
-			lifetime = cacheLifetime(true, seconds)
-			hasMaxAge = true
+			return cacheLifetime(true, seconds)
 		}
 	}
-	return lifetime, true
+	return minCacheLifetime
 }
 
 func transientFailure(err error) bool {
@@ -243,22 +235,39 @@ func (r *Resolver) AllowsRedirectURI(ctx context.Context, clientID, requested st
 // AuthorizeResult is the client-resolution outcome for an authorization request.
 // A refused client or redirect URI sets ErrorPage and leaves Location empty.
 type AuthorizeResult struct {
-	Client    Client
-	ErrorPage bool
-	Status    int
-	Location  string
+	Client      Client
+	RedirectURI string
+	ErrorPage   bool
+	Status      int
+	Location    string
 }
 
-// Authorize resolves clientID and checks redirectURI. Failures never redirect.
+// Authorize resolves clientID and checks redirectURI. A missing redirect URI
+// is accepted only when the client has exactly one registered redirect URI.
+// Failures never redirect.
 func (r *Resolver) Authorize(ctx context.Context, clientID, redirectURI string) AuthorizeResult {
 	client, err := r.Resolve(ctx, clientID)
 	if err != nil {
 		return AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
 	}
-	if redirectURI == "" || !client.AllowsRedirectURI(redirectURI) {
+	resolved, ok := resolveAuthorizeRedirect(client, redirectURI)
+	if !ok {
 		return AuthorizeResult{ErrorPage: true, Status: http.StatusBadRequest}
 	}
-	return AuthorizeResult{Client: client, Status: http.StatusOK}
+	return AuthorizeResult{Client: client, RedirectURI: resolved, Status: http.StatusOK}
+}
+
+func resolveAuthorizeRedirect(client Client, redirectURI string) (string, bool) {
+	if redirectURI == "" {
+		if len(client.RedirectURIs) != 1 {
+			return "", false
+		}
+		return client.RedirectURIs[0], true
+	}
+	if !client.AllowsRedirectURI(redirectURI) {
+		return "", false
+	}
+	return redirectURI, true
 }
 
 // AuthorizationServerMetadata returns the CIMD fields published in metadata

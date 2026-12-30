@@ -256,8 +256,8 @@ func TestCacheLimitClampedTo1000(t *testing.T) {
 	}
 }
 
-func TestCacheControlNoStoreAndNoCacheAreNotCached(t *testing.T) {
-	for _, directive := range []string{"no-store", "no-cache", "max-age=600, no-store"} {
+func TestCIMD05CachesDespiteNoStoreAndInvalidMaxAge(t *testing.T) {
+	for _, directive := range []string{"no-store", "no-cache", "max-age=not-a-number"} {
 		t.Run(directive, func(t *testing.T) {
 			env := startCIMDEnv(t)
 			id := env.docURL("/oauth.json")
@@ -276,16 +276,59 @@ func TestCacheControlNoStoreAndNoCacheAreNotCached(t *testing.T) {
 			if _, err := res.Resolve(context.Background(), id); err != nil {
 				t.Fatal(err)
 			}
+			env.clock.Advance(2 * time.Minute)
 			if _, err := res.Resolve(context.Background(), id); err != nil {
 				t.Fatal(err)
 			}
-			if env.requests.Load() != 2 {
-				t.Fatalf("requests = %d, want uncached refetch", env.requests.Load())
-			}
-			if res.cache.len() != 0 {
-				t.Fatalf("cache size = %d, want 0", res.cache.len())
+			if env.requests.Load() != 1 {
+				t.Fatalf("requests = %d, want cached copy", env.requests.Load())
 			}
 		})
+	}
+}
+
+func TestRefreshReplacesCachedRedirectURIs(t *testing.T) {
+	env := startCIMDEnv(t)
+	id := env.docURL("/oauth.json")
+	redirectA := "https://client.example.com/a"
+	redirectB := "https://client.example.com/b"
+	env.handler.setBody(env.validDoc(id, redirectA, redirectB))
+	res := env.resolverFor(Policy{
+		Mode: ModeAllowlist,
+		Allowlist: []AllowlistEntry{{
+			URL:          id,
+			RedirectURIs: []string{redirectA, redirectB},
+		}},
+	})
+	first, err := res.Resolve(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.AllowsRedirectURI(redirectA) || !first.AllowsRedirectURI(redirectB) {
+		t.Fatalf("initial redirects = %v, want A and B", first.RedirectURIs)
+	}
+
+	env.clock.Advance(6 * time.Minute)
+	env.handler.setBody(env.validDoc(id, redirectA))
+	refreshed, err := res.Resolve(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refreshed.AllowsRedirectURI(redirectA) || refreshed.AllowsRedirectURI(redirectB) {
+		t.Fatalf("refreshed redirects = %v, want only A", refreshed.RedirectURIs)
+	}
+
+	env.clock.Advance(6 * time.Minute)
+	env.handler.setStatus(http.StatusBadGateway)
+	stale, err := res.Resolve(context.Background(), id)
+	if err != nil {
+		t.Fatalf("transient failure discarded the refreshed copy: %v", err)
+	}
+	if !stale.AllowsRedirectURI(redirectA) {
+		t.Fatal("stale copy lost redirect A")
+	}
+	if stale.AllowsRedirectURI(redirectB) {
+		t.Fatal("removed redirect B survived through the stale-copy path")
 	}
 }
 
@@ -404,20 +447,65 @@ func TestCIMD07AllowlistRedirectMustBeListedForEntry(t *testing.T) {
 	}
 }
 
-func TestAuthorizeRefusesEmptyRedirectURI(t *testing.T) {
+func TestAuthorizeEmptyRedirectURIUsesSingleRegisteredURI(t *testing.T) {
+	staticReg, err := NewRegistry([]Client{{
+		ID:           "web-app",
+		RedirectURIs: []string{"https://app.example.com/callback"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticRes, err := NewResolver(ResolverOptions{Static: staticReg, Policy: Policy{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticOne := staticRes.Authorize(context.Background(), "web-app", "")
+	if staticOne.ErrorPage || staticOne.RedirectURI != "https://app.example.com/callback" {
+		t.Fatalf("static client with one redirect URI refused a missing redirect_uri: %+v", staticOne)
+	}
+
+	multiReg, err := NewRegistry([]Client{{
+		ID:           "multi-app",
+		RedirectURIs: []string{"https://app.example.com/callback", "https://app.example.com/other"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiRes, err := NewResolver(ResolverOptions{Static: multiReg, Policy: Policy{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticMany := multiRes.Authorize(context.Background(), "multi-app", "")
+	if !staticMany.ErrorPage || staticMany.Status != http.StatusBadRequest || staticMany.Location != "" {
+		t.Fatalf("static client with two redirect URIs accepted a missing redirect_uri: %+v", staticMany)
+	}
+
 	env := startCIMDEnv(t)
 	id := env.docURL("/oauth.json")
 	env.handler.setBody(env.validDoc(id, "https://client.example.com/cb"))
-	res := env.resolverFor(Policy{
+	cimdOne := env.resolverFor(Policy{
 		Mode: ModeAllowlist,
 		Allowlist: []AllowlistEntry{{
 			URL:          id,
 			RedirectURIs: []string{"https://client.example.com/cb"},
 		}},
 	})
-	got := res.Authorize(context.Background(), id, "")
-	if !got.ErrorPage || got.Status != http.StatusBadRequest || got.Location != "" {
-		t.Fatalf("empty redirect URI was accepted: %+v", got)
+	got := cimdOne.Authorize(context.Background(), id, "")
+	if got.ErrorPage || got.RedirectURI != "https://client.example.com/cb" {
+		t.Fatalf("CIMD client with one redirect URI refused a missing redirect_uri: %+v", got)
+	}
+
+	env.handler.setBody(env.validDoc(id, "https://client.example.com/cb", "https://client.example.com/other"))
+	cimdMany := env.resolverFor(Policy{
+		Mode: ModeAllowlist,
+		Allowlist: []AllowlistEntry{{
+			URL:          id,
+			RedirectURIs: []string{"https://client.example.com/cb", "https://client.example.com/other"},
+		}},
+	})
+	refused := cimdMany.Authorize(context.Background(), id, "")
+	if !refused.ErrorPage || refused.Status != http.StatusBadRequest || refused.Location != "" {
+		t.Fatalf("CIMD client with two redirect URIs accepted a missing redirect_uri: %+v", refused)
 	}
 }
 
