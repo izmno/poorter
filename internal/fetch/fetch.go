@@ -48,6 +48,41 @@ type Result struct {
 	Header http.Header
 }
 
+// StatusError is a non-200 metadata response. Code is the HTTP status.
+type StatusError struct {
+	Code int
+}
+
+func (e *StatusError) Error() string {
+	if e == nil {
+		return ErrStatus.Error()
+	}
+	return fmt.Sprintf("%s: %d", ErrStatus.Error(), e.Code)
+}
+
+func (e *StatusError) Unwrap() error {
+	return ErrStatus
+}
+
+// StatusCode reports the HTTP status from err when the fetch failed with a
+// non-200 response.
+func StatusCode(err error) (int, bool) {
+	var status *StatusError
+	if errors.As(err, &status) && status != nil {
+		return status.Code, true
+	}
+	return 0, false
+}
+
+// Options configures a Client. Zero values keep the production defaults.
+// Tests supply Resolver, Dial, and TLSConfig so fetches stay on local servers.
+type Options struct {
+	Resolver  Resolver
+	Dial      DialFunc
+	TLSConfig *tls.Config
+	Timeout   time.Duration
+}
+
 // Resolver looks up IP addresses for a host. Tests supply a controllable
 // resolver so fetches never use the real network.
 type Resolver interface {
@@ -70,18 +105,43 @@ type Client struct {
 // New returns a Client that uses the system resolver, verifies TLS, and
 // applies the metadata size and time limits.
 func New() *Client {
+	return NewWithOptions(Options{})
+}
+
+// NewWithOptions returns a Client with the given overrides.
+func NewWithOptions(opts Options) *Client {
 	d := &net.Dialer{Timeout: Timeout}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = Timeout
+	}
+	resolver := opts.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	dial := opts.Dial
+	if dial == nil {
+		dial = d.DialContext
+	}
 	return &Client{
-		resolver: net.DefaultResolver,
-		dial:     d.DialContext,
-		timeout:  Timeout,
-		maxBody:  MaxBodyBytes,
+		resolver:  resolver,
+		dial:      dial,
+		tlsConfig: opts.TLSConfig,
+		timeout:   timeout,
+		maxBody:   MaxBodyBytes,
 	}
 }
 
 // Fetch retrieves rawURL with the default client.
 func Fetch(ctx context.Context, rawURL string) (Result, error) {
 	return New().Fetch(ctx, rawURL)
+}
+
+// CheckURL reports whether rawURL meets the metadata URL rules. It does not
+// perform DNS or network I/O.
+func CheckURL(rawURL string) error {
+	_, err := parseMetadataURL(rawURL)
+	return err
 }
 
 // Fetch retrieves rawURL. It returns the body and headers only for a
@@ -123,7 +183,7 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return Result{}, fmt.Errorf("%w: %d", ErrStatus, resp.StatusCode)
+		return Result{}, &StatusError{Code: resp.StatusCode}
 	}
 
 	maxBody := c.maxBody
@@ -137,6 +197,9 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return Result{}, mapFetchError(ctx, err)
+	}
+	if ctx.Err() != nil {
+		return Result{}, mapFetchError(ctx, ctx.Err())
 	}
 	if int64(len(body)) > maxBody {
 		return Result{}, ErrTooLarge
@@ -362,6 +425,10 @@ func mapFetchError(ctx context.Context, err error) error {
 		return nil
 	}
 	if errors.Is(err, ErrInvalidURL) || errors.Is(err, ErrSpecialUse) || errors.Is(err, ErrStatus) || errors.Is(err, ErrTooLarge) || errors.Is(err, ErrTimeout) || errors.Is(err, ErrNoAddress) {
+		return err
+	}
+	var status *StatusError
+	if errors.As(err, &status) {
 		return err
 	}
 	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {

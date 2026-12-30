@@ -1,4 +1,5 @@
-// Package clients resolves static clients and matches redirect URIs.
+// Package clients resolves static clients and Client ID Metadata Documents,
+// and matches redirect URIs.
 package clients
 
 import (
@@ -11,16 +12,20 @@ import (
 	"strings"
 )
 
-// Client is a static client loaded from configuration.
+// Client is a resolved OAuth client.
 // Secret holds the confidential-client secret in memory only and must never
 // be written to logs or error messages.
 type Client struct {
-	ID           string
-	RedirectURIs []string
-	Confidential bool
-	SecretEnv    string
-	Secret       string
-	PreApproved  bool
+	ID            string
+	RedirectURIs  []string
+	Confidential  bool
+	SecretEnv     string
+	Secret        string
+	PreApproved   bool
+	Name          string
+	GrantTypes    []string
+	ResponseTypes []string
+	CIMD          bool
 }
 
 // Registry is the set of static clients fixed at startup.
@@ -53,6 +58,7 @@ func NewRegistry(list []Client) (*Registry, error) {
 	}
 	reg := &Registry{byID: make(map[string]Client, len(list))}
 	for _, c := range list {
+		c.PreApproved = true
 		reg.byID[c.ID] = cloneClient(c)
 	}
 	return reg, nil
@@ -331,7 +337,8 @@ func SecretEqual(configured, presented string) bool {
 func cloneClient(c Client) Client {
 	out := c
 	out.RedirectURIs = append([]string(nil), c.RedirectURIs...)
-	out.PreApproved = true
+	out.GrantTypes = append([]string(nil), c.GrantTypes...)
+	out.ResponseTypes = append([]string(nil), c.ResponseTypes...)
 	return out
 }
 
