@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/keys"
 	"gopkg.in/yaml.v3"
 )
 
@@ -59,6 +60,7 @@ type Store struct {
 type Keys struct {
 	MasterKeyEnv string
 	MasterKey    string
+	Algorithm    string
 }
 
 // Config is the loaded and validated configuration. Secret values are held
@@ -111,6 +113,7 @@ var storeFields = map[string]fieldSpec{
 
 var keysFields = map[string]fieldSpec{
 	"master_key_env": {kind: kindSecret, required: true},
+	"algorithm":      {kind: kindEnum, enum: []string{"rs256", "es256", "eddsa"}},
 }
 
 var rootFields = map[string]fieldSpec{
@@ -510,6 +513,12 @@ func buildConfig(values map[string]any) *Config {
 		if v, ok := m["master_key_env"].(string); ok {
 			cfg.Keys.MasterKeyEnv = v
 		}
+		if v, ok := m["algorithm"].(string); ok {
+			cfg.Keys.Algorithm = v
+		}
+	}
+	if cfg.Keys.Algorithm == "" {
+		cfg.Keys.Algorithm = "rs256"
 	}
 	return cfg
 }
@@ -553,6 +562,11 @@ func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
 	if err != nil {
 		return err
 	}
+	parsed, err := keys.ParseMasterKey(secret)
+	if err != nil {
+		return configErrorf(file, "environment variable %q is not a valid master key", cfg.Keys.MasterKeyEnv)
+	}
+	keys.Zero(parsed)
 	cfg.Keys.MasterKey = secret
 	return nil
 }

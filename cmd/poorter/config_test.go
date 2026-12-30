@@ -15,7 +15,7 @@ func TestLoadConfigReadsSecretFromEnvironment(t *testing.T) {
 	}
 	lookup := func(name string) (string, bool) {
 		if name == "POORTER_TEST_SECRET" {
-			return "s3cr3t-value", true
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
 		}
 		return "", false
 	}
@@ -23,7 +23,7 @@ func TestLoadConfigReadsSecretFromEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Keys.MasterKey != "s3cr3t-value" {
+	if cfg.Keys.MasterKey != "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
 		t.Fatal("loaded secret did not match the environment value")
 	}
 }
