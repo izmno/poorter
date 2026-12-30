@@ -10,6 +10,21 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: poorter
+          MYSQL_DATABASE: poorter
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ppoorter"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      POORTER_TEST_MYSQL_DSN: root:poorter@tcp(127.0.0.1:3306)/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +108,21 @@ jobs:
 
   check:
     runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: poorter
+          MYSQL_DATABASE: poorter
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ppoorter"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      POORTER_TEST_MYSQL_DSN: root:poorter@tcp(127.0.0.1:3306)/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

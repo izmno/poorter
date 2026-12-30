@@ -27,6 +27,8 @@ func run(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	switch args[0] {
 	case "check-config":
 		return runCheckConfig(args[1:], stdout, stderr, lookup)
+	case "migrate":
+		return runMigrate(args[1:], stdout, stderr, lookup)
 	default:
 		printCommands(stderr)
 		return 1
