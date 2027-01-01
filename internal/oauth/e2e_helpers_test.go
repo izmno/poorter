@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -30,14 +31,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/connectors"
 	"github.com/izmno/poorter/internal/consent"
 	"github.com/izmno/poorter/internal/fetch"
 	"github.com/izmno/poorter/internal/keys"
-	"github.com/izmno/poorter/internal/oauth"
-	"github.com/izmno/poorter/internal/oidc"
+	poauth "github.com/izmno/poorter/internal/oauth"
+	poidc "github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
+	"golang.org/x/oauth2"
 
 	_ "github.com/go-mysql-org/go-mysql/driver"
 	_ "modernc.org/sqlite"
@@ -50,7 +53,6 @@ const (
 	e2eAudience     = "https://api.example.com"
 	e2eUpstreamHost = "idp.example.com"
 	e2ePublicV4     = "1.1.1.1"
-	e2eScope        = "openid profile email offline_access"
 	e2eMaxRedirects = 8
 )
 
@@ -86,28 +88,7 @@ type e2eTokens struct {
 	RefreshToken string
 	IDToken      string
 	TokenType    string
-	Scope        string
-}
-
-type e2eDiscovery struct {
-	Issuer                string `json:"issuer"`
-	AuthorizationEndpoint string `json:"authorization_endpoint"`
-	TokenEndpoint         string `json:"token_endpoint"`
-	JWKSURI               string `json:"jwks_uri"`
-	UserinfoEndpoint      string `json:"userinfo_endpoint"`
-	RevocationEndpoint    string `json:"revocation_endpoint"`
-}
-
-type e2eJWKSet struct {
-	Keys []e2eJWK `json:"keys"`
-}
-
-type e2eJWK struct {
-	Kty string `json:"kty"`
-	Kid string `json:"kid"`
-	Alg string `json:"alg"`
-	N   string `json:"n"`
-	E   string `json:"e"`
+	raw          *oauth2.Token
 }
 
 type relyingParty struct {
@@ -152,7 +133,7 @@ func e2eProtocolHandler(t *testing.T, issuer string, st *store.SQLStore, master 
 	if err != nil {
 		t.Fatal(err)
 	}
-	oidcHandler := oidc.New(oidc.Options{
+	oidcHandler := poidc.New(poidc.Options{
 		Issuer:           issuer,
 		Audience:         e2eAudience,
 		AllowedAudiences: []string{e2eResource},
@@ -186,7 +167,7 @@ func e2eProtocolHandler(t *testing.T, issuer string, st *store.SQLStore, master 
 	if err != nil {
 		t.Fatal(err)
 	}
-	oauthHandler := oauth.New(oauth.Options{
+	oauthHandler := poauth.New(poauth.Options{
 		Issuer:           issuer,
 		Audience:         e2eAudience,
 		AllowedResources: []string{e2eResource},
@@ -204,16 +185,16 @@ func e2eProtocolHandler(t *testing.T, issuer string, st *store.SQLStore, master 
 	})
 	consentHandler.SetFinisher(oauthHandler)
 	conn.SetCompleter(oauthHandler)
-	if err := oidcHandler.Register(oidc.Endpoint{
-		Kind:          oidc.Authorization,
+	if err := oidcHandler.Register(poidc.Endpoint{
+		Kind:          poidc.Authorization,
 		Path:          "/authorize",
 		Handler:       oauthHandler,
 		ResponseTypes: []string{"code"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := oidcHandler.Register(oidc.Endpoint{
-		Kind:        oidc.Token,
+	if err := oidcHandler.Register(poidc.Endpoint{
+		Kind:        poidc.Token,
 		Path:        "/token",
 		Handler:     oauthHandler,
 		GrantTypes:  []string{"authorization_code", "refresh_token"},
@@ -221,22 +202,22 @@ func e2eProtocolHandler(t *testing.T, issuer string, st *store.SQLStore, master 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := oidcHandler.Register(oidc.Endpoint{
-		Kind:    oidc.Revocation,
+	if err := oidcHandler.Register(poidc.Endpoint{
+		Kind:    poidc.Revocation,
 		Path:    "/revoke",
 		Handler: oauthHandler,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := oidcHandler.Register(oidc.Endpoint{
-		Kind:    oidc.Userinfo,
+	if err := oidcHandler.Register(poidc.Endpoint{
+		Kind:    poidc.Userinfo,
 		Path:    "/userinfo",
 		Handler: oidcHandler.UserinfoHandler(),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := oidcHandler.Register(oidc.Endpoint{
-		Kind:    oidc.EndSession,
+	if err := oidcHandler.Register(poidc.Endpoint{
+		Kind:    poidc.EndSession,
 		Path:    "/logout",
 		Handler: oauthHandler,
 	}); err != nil {
@@ -253,12 +234,12 @@ type e2eUserProfiles struct {
 	db *store.SQLStore
 }
 
-func (u e2eUserProfiles) LookupUser(ctx context.Context, sub string) (oidc.UserProfile, error) {
+func (u e2eUserProfiles) LookupUser(ctx context.Context, sub string) (poidc.UserProfile, error) {
 	claims, err := u.db.LookupUserClaims(ctx, sub)
 	if err != nil {
-		return oidc.UserProfile{}, err
+		return poidc.UserProfile{}, err
 	}
-	return oidc.UserProfile{
+	return poidc.UserProfile{
 		Name:          claims.Name,
 		Email:         claims.Email,
 		EmailVerified: claims.EmailVerified,
@@ -310,45 +291,44 @@ func newRelyingParty(t *testing.T, env *e2eEnv) *relyingParty {
 	}
 }
 
-func (rp *relyingParty) discover() e2eDiscovery {
+func (rp *relyingParty) ctx() context.Context {
+	return oidc.ClientContext(context.Background(), rp.env.client)
+}
+
+func (rp *relyingParty) provider() *oidc.Provider {
 	rp.t.Helper()
-	var doc e2eDiscovery
-	rp.getJSON(rp.env.issuer+"/.well-known/openid-configuration", &doc)
-	if doc.Issuer != rp.env.issuer {
-		rp.t.Fatalf("discovery issuer = %q", doc.Issuer)
+	provider, err := oidc.NewProvider(rp.ctx(), rp.env.issuer)
+	if err != nil {
+		rp.t.Fatalf("oidc discovery: %v", err)
 	}
-	if doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" || doc.JWKSURI == "" || doc.UserinfoEndpoint == "" || doc.RevocationEndpoint == "" {
-		rp.t.Fatal("discovery document is missing an endpoint")
+	return provider
+}
+
+func (rp *relyingParty) oauth2Config(provider *oidc.Provider) oauth2.Config {
+	endpoint := provider.Endpoint()
+	endpoint.AuthStyle = oauth2.AuthStyleInParams
+	return oauth2.Config{
+		ClientID:    rp.clientID,
+		RedirectURL: rp.redirect,
+		Endpoint:    endpoint,
+		Scopes:      []string{oidc.ScopeOpenID, oidc.ScopeProfile, oidc.ScopeEmail, oidc.ScopeOfflineAccess},
 	}
-	return doc
 }
 
 func (rp *relyingParty) signIn() (e2eTokens, string) {
 	rp.t.Helper()
-	doc := rp.discover()
-	verifier := e2eRandomURL(rp.t, 32)
-	sum := sha256.Sum256([]byte(verifier))
-	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	provider := rp.provider()
+	cfg := rp.oauth2Config(provider)
+	verifier := oauth2.GenerateVerifier()
 	state := e2eRandomURL(rp.t, 16)
 	nonce := e2eRandomURL(rp.t, 16)
+	authURL := cfg.AuthCodeURL(state,
+		oidc.Nonce(nonce),
+		oauth2.S256ChallengeOption(verifier),
+		oauth2.SetAuthURLParam("resource", rp.resource),
+	)
 
-	auth, err := url.Parse(doc.AuthorizationEndpoint)
-	if err != nil {
-		rp.t.Fatal(err)
-	}
-	query := auth.Query()
-	query.Set("response_type", "code")
-	query.Set("client_id", rp.clientID)
-	query.Set("redirect_uri", rp.redirect)
-	query.Set("scope", e2eScope)
-	query.Set("state", state)
-	query.Set("nonce", nonce)
-	query.Set("code_challenge", challenge)
-	query.Set("code_challenge_method", "S256")
-	query.Set("resource", rp.resource)
-	auth.RawQuery = query.Encode()
-
-	callback := rp.followToRedirectURI(auth.String())
+	callback := rp.followToRedirectURI(authURL)
 	if callback.Query().Get("error") != "" {
 		rp.t.Fatalf("authorization error = %q", callback.Query().Get("error"))
 	}
@@ -363,19 +343,30 @@ func (rp *relyingParty) signIn() (e2eTokens, string) {
 		rp.t.Fatal("authorization response is missing a code")
 	}
 
-	form := url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {rp.redirect},
-		"client_id":     {rp.clientID},
-		"code_verifier": {verifier},
-		"resource":      {rp.resource},
+	tok, err := cfg.Exchange(rp.ctx(), code,
+		oauth2.VerifierOption(verifier),
+		oauth2.SetAuthURLParam("resource", rp.resource),
+	)
+	if err != nil {
+		rp.t.Fatalf("token exchange: %v", err)
 	}
-	tokens := rp.postToken(doc.TokenEndpoint, form)
+	tokens := tokensFromOAuth2(rp.t, tok)
 	if tokens.AccessToken == "" || tokens.IDToken == "" || tokens.RefreshToken == "" {
 		rp.t.Fatal("token response is missing access, id, or refresh token")
 	}
 	return tokens, nonce
+}
+
+func tokensFromOAuth2(t *testing.T, tok *oauth2.Token) e2eTokens {
+	t.Helper()
+	rawID, _ := tok.Extra("id_token").(string)
+	return e2eTokens{
+		AccessToken:  tok.AccessToken,
+		RefreshToken: tok.RefreshToken,
+		IDToken:      rawID,
+		TokenType:    tok.TokenType,
+		raw:          tok,
+	}
 }
 
 func (rp *relyingParty) followToRedirectURI(start string) *url.URL {
@@ -412,111 +403,117 @@ func (rp *relyingParty) followToRedirectURI(start string) *url.URL {
 	return nil
 }
 
-func (rp *relyingParty) verifyIDToken(raw, nonce string) map[string]any {
+func (rp *relyingParty) verifyIDToken(raw, accessToken, nonce string) *oidc.IDToken {
 	rp.t.Helper()
-	doc := rp.discover()
-	var keys e2eJWKSet
-	rp.getJSON(doc.JWKSURI, &keys)
-	claims, err := verifyE2EIDToken(raw, doc.Issuer, rp.clientID, nonce, keys)
+	idToken, err := rp.verifyIDTokenErr(raw, accessToken, nonce, rp.clientID, rp.env.issuer, nil)
 	if err != nil {
 		rp.t.Fatalf("id token verification failed: %v", err)
 	}
-	return claims
+	return idToken
 }
 
-func (rp *relyingParty) refresh(refreshToken string) e2eTokens {
+func (rp *relyingParty) verifyIDTokenErr(raw, accessToken, nonce, clientID, issuer string, now func() time.Time) (*oidc.IDToken, error) {
 	rp.t.Helper()
-	doc := rp.discover()
-	return rp.postToken(doc.TokenEndpoint, url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
-		"client_id":     {rp.clientID},
-		"resource":      {rp.resource},
-	})
+	provider := rp.provider()
+	cfg := &oidc.Config{ClientID: clientID, Now: now}
+	var verifier *oidc.IDTokenVerifier
+	if issuer == rp.env.issuer {
+		verifier = provider.Verifier(cfg)
+	} else {
+		var meta struct {
+			JWKSURI string `json:"jwks_uri"`
+		}
+		if err := provider.Claims(&meta); err != nil {
+			return nil, err
+		}
+		verifier = oidc.NewVerifier(issuer, oidc.NewRemoteKeySet(rp.ctx(), meta.JWKSURI), cfg)
+	}
+	idToken, err := verifier.Verify(rp.ctx(), raw)
+	if err != nil {
+		return nil, err
+	}
+	if nonce == "" || idToken.Nonce != nonce {
+		return nil, fmt.Errorf("id token nonce check failed")
+	}
+	if idToken.AccessTokenHash == "" {
+		return nil, fmt.Errorf("id token is missing at_hash")
+	}
+	if err := idToken.VerifyAccessToken(accessToken); err != nil {
+		return nil, err
+	}
+	return idToken, nil
 }
 
-func (rp *relyingParty) refreshStatus(refreshToken string) (int, string) {
+func (rp *relyingParty) refresh(tokens e2eTokens) e2eTokens {
 	rp.t.Helper()
-	doc := rp.discover()
-	status, body := rp.postForm(doc.TokenEndpoint, url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
-		"client_id":     {rp.clientID},
-		"resource":      {rp.resource},
-	})
-	var parsed map[string]any
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		rp.t.Fatalf("token error json: %v", err)
+	tok, err := rp.refreshErr(tokens)
+	if err != nil {
+		rp.t.Fatalf("refresh: %v", err)
 	}
-	errCode, _ := parsed["error"].(string)
-	return status, errCode
+	return tokensFromOAuth2(rp.t, tok)
 }
 
-func (rp *relyingParty) userinfo(accessToken string) (int, map[string]any) {
+func (rp *relyingParty) refreshErr(tokens e2eTokens) (*oauth2.Token, error) {
 	rp.t.Helper()
-	doc := rp.discover()
-	req, err := http.NewRequest(http.MethodGet, doc.UserinfoEndpoint, nil)
-	if err != nil {
-		rp.t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	resp, err := rp.env.client.Do(req)
-	if err != nil {
-		rp.t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		rp.t.Fatal(err)
-	}
-	var parsed map[string]any
-	if resp.StatusCode == http.StatusOK {
-		if err := json.Unmarshal(body, &parsed); err != nil {
-			rp.t.Fatalf("userinfo json: %v", err)
+	provider := rp.provider()
+	cfg := rp.oauth2Config(provider)
+	current := tokens.raw
+	if current == nil {
+		current = &oauth2.Token{
+			AccessToken:  tokens.AccessToken,
+			RefreshToken: tokens.RefreshToken,
+			TokenType:    tokens.TokenType,
 		}
 	}
-	return resp.StatusCode, parsed
+	forced := *current
+	forced.Expiry = time.Now().Add(-time.Second)
+	return cfg.TokenSource(rp.ctx(), &forced).Token()
+}
+
+func (rp *relyingParty) refreshStatus(tokens e2eTokens) (int, string) {
+	rp.t.Helper()
+	_, err := rp.refreshErr(tokens)
+	if err == nil {
+		rp.t.Fatal("refresh succeeded, want invalid_grant")
+	}
+	var retrieve *oauth2.RetrieveError
+	if !errors.As(err, &retrieve) || retrieve.Response == nil {
+		rp.t.Fatalf("refresh error: %v", err)
+	}
+	return retrieve.Response.StatusCode, retrieve.ErrorCode
+}
+
+func (rp *relyingParty) userinfo(accessToken string) (int, string) {
+	rp.t.Helper()
+	provider := rp.provider()
+	info, err := provider.UserInfo(rp.ctx(), oauth2.StaticTokenSource(&oauth2.Token{
+		AccessToken: accessToken,
+		TokenType:   "Bearer",
+	}))
+	if err != nil {
+		rp.t.Fatalf("userinfo: %v", err)
+	}
+	return http.StatusOK, info.Subject
 }
 
 func (rp *relyingParty) revoke(token string) int {
 	rp.t.Helper()
-	doc := rp.discover()
-	status, _ := rp.postForm(doc.RevocationEndpoint, url.Values{
+	provider := rp.provider()
+	var meta struct {
+		RevocationEndpoint string `json:"revocation_endpoint"`
+	}
+	if err := provider.Claims(&meta); err != nil {
+		rp.t.Fatal(err)
+	}
+	if meta.RevocationEndpoint == "" {
+		rp.t.Fatal("discovery document is missing revocation_endpoint")
+	}
+	form := url.Values{
 		"token":           {token},
 		"client_id":       {rp.clientID},
 		"token_type_hint": {"refresh_token"},
-	})
-	return status
-}
-
-func (rp *relyingParty) postToken(endpoint string, form url.Values) e2eTokens {
-	rp.t.Helper()
-	status, body := rp.postForm(endpoint, form)
-	if status != http.StatusOK {
-		rp.t.Fatalf("token status = %d", status)
 	}
-	var parsed struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		IDToken      string `json:"id_token"`
-		TokenType    string `json:"token_type"`
-		Scope        string `json:"scope"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		rp.t.Fatalf("token json: %v", err)
-	}
-	return e2eTokens{
-		AccessToken:  parsed.AccessToken,
-		RefreshToken: parsed.RefreshToken,
-		IDToken:      parsed.IDToken,
-		TokenType:    parsed.TokenType,
-		Scope:        parsed.Scope,
-	}
-}
-
-func (rp *relyingParty) postForm(endpoint string, form url.Values) (int, []byte) {
-	rp.t.Helper()
-	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequest(http.MethodPost, meta.RevocationEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		rp.t.Fatal(err)
 	}
@@ -526,117 +523,8 @@ func (rp *relyingParty) postForm(endpoint string, form url.Values) (int, []byte)
 		rp.t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		rp.t.Fatal(err)
-	}
-	return resp.StatusCode, body
-}
-
-func (rp *relyingParty) getJSON(rawURL string, dest any) {
-	rp.t.Helper()
-	resp, err := rp.env.client.Get(rawURL)
-	if err != nil {
-		rp.t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		rp.t.Fatalf("GET %s status = %d", resp.Request.URL.Path, resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(dest); err != nil {
-		rp.t.Fatal(err)
-	}
-}
-
-func verifyE2EIDToken(raw, issuer, clientID, nonce string, keys e2eJWKSet) (map[string]any, error) {
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
-		return nil, fmt.Errorf("id token is not a compact JWT")
-	}
-	headerRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return nil, fmt.Errorf("id token header")
-	}
-	payloadRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("id token payload")
-	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, fmt.Errorf("id token signature")
-	}
-	var header map[string]any
-	if err := json.Unmarshal(headerRaw, &header); err != nil {
-		return nil, fmt.Errorf("id token header json")
-	}
-	alg, _ := header["alg"].(string)
-	kid, _ := header["kid"].(string)
-	if alg != "RS256" || kid == "" {
-		return nil, fmt.Errorf("id token algorithm")
-	}
-	pub, err := e2eRSAPublicKey(keys, kid)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig); err != nil {
-		return nil, fmt.Errorf("id token signature check failed")
-	}
-	var claims map[string]any
-	if err := json.Unmarshal(payloadRaw, &claims); err != nil {
-		return nil, fmt.Errorf("id token claims json")
-	}
-	gotIss, _ := claims["iss"].(string)
-	if gotIss != issuer {
-		return nil, fmt.Errorf("id token issuer check failed")
-	}
-	if !e2eAudienceContains(claims["aud"], clientID) {
-		return nil, fmt.Errorf("id token audience check failed")
-	}
-	gotNonce, _ := claims["nonce"].(string)
-	if nonce == "" || gotNonce != nonce {
-		return nil, fmt.Errorf("id token nonce check failed")
-	}
-	exp, ok := claims["exp"].(float64)
-	if !ok || !time.Now().UTC().Before(time.Unix(int64(exp), 0)) {
-		return nil, fmt.Errorf("id token expiry check failed")
-	}
-	if sub, _ := claims["sub"].(string); sub == "" {
-		return nil, fmt.Errorf("id token subject missing")
-	}
-	return claims, nil
-}
-
-func e2eRSAPublicKey(keys e2eJWKSet, kid string) (*rsa.PublicKey, error) {
-	for _, key := range keys.Keys {
-		if key.Kid != kid || key.Kty != "RSA" {
-			continue
-		}
-		nBytes, err := base64.RawURLEncoding.DecodeString(key.N)
-		if err != nil {
-			return nil, fmt.Errorf("jwks modulus")
-		}
-		eBytes, err := base64.RawURLEncoding.DecodeString(key.E)
-		if err != nil {
-			return nil, fmt.Errorf("jwks exponent")
-		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: int(new(big.Int).SetBytes(eBytes).Int64())}, nil
-	}
-	return nil, fmt.Errorf("jwks key not found")
-}
-
-func e2eAudienceContains(raw any, clientID string) bool {
-	switch aud := raw.(type) {
-	case string:
-		return aud == clientID
-	case []any:
-		for _, item := range aud {
-			if s, ok := item.(string); ok && s == clientID {
-				return true
-			}
-		}
-	}
-	return false
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
 }
 
 func tamperE2ESignature(raw string) string {

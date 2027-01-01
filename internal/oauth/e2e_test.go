@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/izmno/poorter/internal/store"
 )
@@ -16,9 +17,9 @@ func TestE2E01RunsOnSQLiteAndMySQL(t *testing.T) {
 		t.Run(tc.driver, func(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
-			doc := rp.discover()
-			if doc.Issuer != env.issuer {
-				t.Fatal("discovery issuer mismatch")
+			provider := rp.provider()
+			if provider.Endpoint().AuthURL == "" || provider.Endpoint().TokenURL == "" {
+				t.Fatal("discovery is missing an endpoint")
 			}
 			seen[tc.driver] = true
 		})
@@ -53,12 +54,15 @@ func TestE2E03VerifyIDTokenThroughDiscoveryAndJWKS(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
 			tokens, nonce := rp.signIn()
-			claims := rp.verifyIDToken(tokens.IDToken, nonce)
-			if claims["nonce"] != nonce {
+			idToken := rp.verifyIDToken(tokens.IDToken, tokens.AccessToken, nonce)
+			if idToken.Nonce != nonce {
 				t.Fatal("verified nonce does not match the nonce sent")
 			}
-			if claims["iss"] != env.issuer {
+			if idToken.Issuer != env.issuer {
 				t.Fatal("verified issuer does not match discovery")
+			}
+			if idToken.AccessTokenHash == "" {
+				t.Fatal("id token is missing at_hash")
 			}
 		})
 	}
@@ -70,18 +74,26 @@ func TestE2E04BrokenIDTokenChecksFail(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
 			tokens, nonce := rp.signIn()
-			doc := rp.discover()
-			var keys e2eJWKSet
-			rp.getJSON(doc.JWKSURI, &keys)
+			idToken := rp.verifyIDToken(tokens.IDToken, tokens.AccessToken, nonce)
+			if idToken.Subject == "" {
+				t.Fatal("unmodified id token did not verify")
+			}
 
-			if _, err := verifyE2EIDToken(tamperE2ESignature(tokens.IDToken), doc.Issuer, rp.clientID, nonce, keys); err == nil {
+			if _, err := rp.verifyIDTokenErr(tamperE2ESignature(tokens.IDToken), tokens.AccessToken, nonce, rp.clientID, env.issuer, nil); err == nil {
 				t.Fatal("tampered id token signature was accepted")
 			}
-			if _, err := verifyE2EIDToken(tokens.IDToken, doc.Issuer, rp.clientID, nonce+"-other", keys); err == nil {
+			if _, err := rp.verifyIDTokenErr(tokens.IDToken, tokens.AccessToken, nonce+"-other", rp.clientID, env.issuer, nil); err == nil {
 				t.Fatal("id token nonce mismatch was accepted")
 			}
-			if _, err := verifyE2EIDToken(tokens.IDToken, "https://other.example.com", rp.clientID, nonce, keys); err == nil {
+			if _, err := rp.verifyIDTokenErr(tokens.IDToken, tokens.AccessToken, nonce, rp.clientID, "https://other.example.com", nil); err == nil {
 				t.Fatal("id token issuer mismatch was accepted")
+			}
+			if _, err := rp.verifyIDTokenErr(tokens.IDToken, tokens.AccessToken, nonce, "other-app", env.issuer, nil); err == nil {
+				t.Fatal("id token audience mismatch was accepted")
+			}
+			expiredNow := func() time.Time { return idToken.Expiry.Add(time.Second) }
+			if _, err := rp.verifyIDTokenErr(tokens.IDToken, tokens.AccessToken, nonce, rp.clientID, env.issuer, expiredNow); err == nil {
+				t.Fatal("expired id token was accepted")
 			}
 		})
 	}
@@ -93,7 +105,7 @@ func TestE2E05RefreshIssuesNewTokens(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
 			first, _ := rp.signIn()
-			second := rp.refresh(first.RefreshToken)
+			second := rp.refresh(first)
 			if second.AccessToken == "" || second.AccessToken == first.AccessToken {
 				t.Fatal("refresh did not issue a new access token")
 			}
@@ -110,14 +122,12 @@ func TestE2E06UserinfoSubjectMatchesIDToken(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
 			tokens, nonce := rp.signIn()
-			claims := rp.verifyIDToken(tokens.IDToken, nonce)
-			status, body := rp.userinfo(tokens.AccessToken)
+			idToken := rp.verifyIDToken(tokens.IDToken, tokens.AccessToken, nonce)
+			status, sub := rp.userinfo(tokens.AccessToken)
 			if status != http.StatusOK {
 				t.Fatalf("userinfo status = %d", status)
 			}
-			sub, _ := body["sub"].(string)
-			idSub, _ := claims["sub"].(string)
-			if sub == "" || sub != idSub {
+			if sub == "" || sub != idToken.Subject {
 				t.Fatal("userinfo sub does not match the id token sub")
 			}
 		})
@@ -130,11 +140,11 @@ func TestE2E07RevokeRefreshToken(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
 			first, _ := rp.signIn()
-			latest := rp.refresh(first.RefreshToken)
+			latest := rp.refresh(first)
 			if status := rp.revoke(latest.RefreshToken); status != http.StatusOK {
 				t.Fatalf("revoke status = %d", status)
 			}
-			status, errCode := rp.refreshStatus(latest.RefreshToken)
+			status, errCode := rp.refreshStatus(latest)
 			if status != http.StatusBadRequest || errCode != "invalid_grant" {
 				t.Fatalf("refresh after revoke status = %d error = %q", status, errCode)
 			}
@@ -148,14 +158,12 @@ func TestE2E08RefreshReuseDetection(t *testing.T) {
 			env := startE2E(t, tc.driver)
 			rp := newRelyingParty(t, env)
 			first, _ := rp.signIn()
-			r1 := first.RefreshToken
-			rotated := rp.refresh(r1)
-			r2 := rotated.RefreshToken
-			status, errCode := rp.refreshStatus(r1)
+			rotated := rp.refresh(first)
+			status, errCode := rp.refreshStatus(first)
 			if status != http.StatusBadRequest || errCode != "invalid_grant" {
 				t.Fatalf("replayed refresh status = %d error = %q", status, errCode)
 			}
-			status, errCode = rp.refreshStatus(r2)
+			status, errCode = rp.refreshStatus(rotated)
 			if status != http.StatusBadRequest || errCode != "invalid_grant" {
 				t.Fatalf("refresh after reuse status = %d error = %q", status, errCode)
 			}
