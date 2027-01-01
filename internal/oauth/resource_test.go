@@ -227,6 +227,80 @@ func TestResourceAudienceKeepsUserinfoAndRevoke(t *testing.T) {
 	}
 }
 
+func TestReplayWithBadResourceRevokesGrant(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(url.Values)
+	}{
+		{name: "unlisted", mutate: func(form url.Values) {
+			form.Set("resource", "https://evil.example.com/mcp")
+		}},
+		{name: "malformed", mutate: func(form url.Values) {
+			form.Set("resource", testResource+"#x")
+		}},
+		{name: "repeated", mutate: func(form url.Values) {
+			form["resource"] = []string{testResource, testResource2}
+		}},
+	}
+	for _, tc := range oauthDSNs(t) {
+		for _, replayCase := range cases {
+			t.Run(tc.driver+"/"+replayCase.name, func(t *testing.T) {
+				env := newTokenEnv(t, tc.driver, nil)
+				code := env.issue(t, "scope="+url.QueryEscape("openid offline_access"), "nonce="+testNonce, "resource="+url.QueryEscape(testResource))
+				issued := env.post(t, publicTokenForm(code, testVerifier))
+				assertTokenOK(t, issued)
+				body := decodeTokenBody(t, issued)
+				access := body["access_token"].(string)
+				refresh := body["refresh_token"].(string)
+				if userinfoStatus(t, env, access) != http.StatusOK {
+					t.Fatal("userinfo refused a live access token")
+				}
+
+				replay := publicTokenForm(code, testVerifier)
+				replayCase.mutate(replay)
+				assertTokenError(t, env.post(t, replay), http.StatusBadRequest, "invalid_grant")
+				if userinfoStatus(t, env, access) != http.StatusUnauthorized {
+					t.Fatal("userinfo accepted the earlier access token after replay")
+				}
+				assertTokenError(t, env.post(t, refreshForm(refresh, testClientID, "")), http.StatusBadRequest, "invalid_grant")
+			})
+		}
+	}
+}
+
+func TestRemovedAllowlistResourceRefusesIssueAndRefresh(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newTokenEnv(t, tc.driver, nil)
+			code := env.issue(t, "scope="+url.QueryEscape("openid offline_access"), "nonce="+testNonce, "resource="+url.QueryEscape(testResource))
+			shrinkAllowedResources(env.handler, testResource2)
+			assertTokenError(t, env.post(t, publicTokenForm(code, testVerifier)), http.StatusBadRequest, "invalid_target")
+
+			restore := newTokenEnv(t, tc.driver, nil)
+			issuedCode := restore.issue(t, "scope="+url.QueryEscape("openid offline_access"), "nonce="+testNonce, "resource="+url.QueryEscape(testResource))
+			issued := restore.post(t, publicTokenForm(issuedCode, testVerifier))
+			assertTokenOK(t, issued)
+			refresh := decodeTokenBody(t, issued)["refresh_token"].(string)
+			shrinkAllowedResources(restore.handler, testResource2)
+			assertTokenError(t, restore.post(t, refreshForm(refresh, testClientID, "")), http.StatusBadRequest, "invalid_target")
+
+			restore.handler.allowedResources = append([]string(nil), testAllowedResources...)
+			restore.handler.allowResource = allowedResourceSet(restore.handler.allowedResources)
+			retried := restore.post(t, refreshForm(refresh, testClientID, ""))
+			assertTokenOK(t, retried)
+			claims := verifyAccessToken(t, restore, decodeTokenBody(t, retried)["access_token"].(string))
+			if claims["aud"] != testResource {
+				t.Fatalf("aud = %v, want %s", claims["aud"], testResource)
+			}
+		})
+	}
+}
+
+func shrinkAllowedResources(h *Handler, keep ...string) {
+	h.allowedResources = append([]string(nil), keep...)
+	h.allowResource = allowedResourceSet(h.allowedResources)
+}
+
 func TestMatchingTokenResourceAccepted(t *testing.T) {
 	env := newTokenEnv(t, store.DriverSQLite, nil)
 	code := env.issue(t, "scope=openid", "nonce="+testNonce, "resource="+url.QueryEscape(testResource))

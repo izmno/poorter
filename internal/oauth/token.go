@@ -91,11 +91,6 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusUnauthorized, "invalid_client", usedBasic)
 		return
 	}
-	if _, _, ok := h.parseResourceValues(r.PostForm["resource"]); !ok {
-		h.log("invalid_target")
-		writeTokenError(w, http.StatusBadRequest, "invalid_target", false)
-		return
-	}
 
 	code, hasCode := formValue(r.PostForm, "code")
 	redirectURI, hasRedirect := formValue(r.PostForm, "redirect_uri")

@@ -797,6 +797,9 @@ func (h *Handler) audienceForTokenRequest(stored string, values []string) (strin
 		return "", false
 	}
 	grant := grantResource(stored)
+	if grant != "" && !h.resourceAllowed(grant) {
+		return "", false
+	}
 	if present && requested != grant {
 		return "", false
 	}
