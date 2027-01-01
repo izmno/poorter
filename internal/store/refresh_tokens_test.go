@@ -107,6 +107,39 @@ func TestRotateRefreshTokenIsAtomicAndDetectsReuse(t *testing.T) {
 	}
 }
 
+func TestGetAccessTokenReturnsStoredRecord(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st, err := Open(context.Background(), tc.driver, tc.dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if _, err := st.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+			if err := st.InsertAccessToken(context.Background(), AccessToken{
+				JTI:       "jti-lookup",
+				CodeHash:  "grant-lookup",
+				ExpiresAt: now.Add(10 * time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.GetAccessToken(context.Background(), "jti-lookup")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.JTI != "jti-lookup" || got.CodeHash != "grant-lookup" || !got.RevokedAt.IsZero() {
+				t.Fatalf("got = %+v", got)
+			}
+			if _, err := st.GetAccessToken(context.Background(), "missing"); err != ErrAccessTokenNotFound {
+				t.Fatalf("missing err = %v", err)
+			}
+		})
+	}
+}
+
 func TestRotateRefreshTokenConcurrentAtMostOnce(t *testing.T) {
 	for _, tc := range suiteTargets(t) {
 		t.Run(tc.driver, func(t *testing.T) {

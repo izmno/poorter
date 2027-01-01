@@ -165,6 +165,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Tokens:                  db,
 		Users:                   db,
 		IssueGuard:              db,
+		Keys:                    db,
 		Signer:                  keys.NewSigner(db, masterKey),
 		AccessTokenLifetime:     cfg.AccessTokenLifetime,
 		RefreshIdleLifetime:     cfg.RefreshIdleLifetime,
@@ -223,6 +224,13 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Handler:     oauthHandler,
 		GrantTypes:  []string{"authorization_code", "refresh_token"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
+	}); err != nil {
+		return nil, err
+	}
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:    oidc.Revocation,
+		Path:    "/revoke",
+		Handler: oauthHandler,
 	}); err != nil {
 		return nil, err
 	}

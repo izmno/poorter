@@ -47,6 +47,38 @@ func (s *SQLStore) RevokeAccessTokensForCode(ctx context.Context, codeHash strin
 	return nil
 }
 
+// GetAccessToken returns the stored record for an access-token id.
+func (s *SQLStore) GetAccessToken(ctx context.Context, jti string) (AccessToken, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		rec     AccessToken
+		expires string
+		revoked sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `SELECT jti, code_hash, expires_at, revoked_at FROM poorter_access_tokens WHERE jti = ?`, jti).
+		Scan(&rec.JTI, &rec.CodeHash, &expires, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AccessToken{}, ErrAccessTokenNotFound
+	}
+	if err != nil {
+		return AccessToken{}, sanitizeError(err, s.dsn)
+	}
+	parsed, err := parseStoredTime(expires)
+	if err != nil {
+		return AccessToken{}, sanitizeError(err, s.dsn)
+	}
+	rec.ExpiresAt = parsed
+	if revoked.Valid && revoked.String != "" {
+		rec.RevokedAt, err = parseStoredTime(revoked.String)
+		if err != nil {
+			return AccessToken{}, sanitizeError(err, s.dsn)
+		}
+	}
+	return rec, nil
+}
+
 // AccessTokenRevoked reports whether the access token id is recorded as revoked.
 func (s *SQLStore) AccessTokenRevoked(ctx context.Context, jti string) (bool, error) {
 	if ctx == nil {
