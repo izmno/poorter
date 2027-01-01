@@ -38,12 +38,18 @@ Until a consent screen is implemented, Poorter issues an authorization code only
 issuer: https://auth.example.com
 audience: https://api.example.com
 access_token_lifetime: 10m
+refresh_token_idle_lifetime: 336h
+refresh_token_absolute_lifetime: 2160h
 token_rate_limit: 60
 ```
 
 `audience` is the default access-token audience until resource indicators set `aud`. When it is omitted, the audience is the issuer.
 
 `access_token_lifetime` is a Go duration in whole seconds. The default is `10m`. Values shorter than `1m` or longer than `10m` are refused, matching the retired-key JWKS overlap so tokens never outlive their published key.
+
+`refresh_token_idle_lifetime` is a Go duration in whole seconds. The default is `336h` (14 days). A refresh token that is unused for longer than this lifetime is refused.
+
+`refresh_token_absolute_lifetime` is a Go duration in whole seconds. The default is `2160h` (90 days). A refresh token cannot be used after this lifetime from grant creation, even if it was refreshed recently. The idle lifetime must not exceed the absolute lifetime.
 
 `token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After` and do not resolve the client. The limiter tracks a bounded number of client addresses and evicts the oldest. Behind a reverse proxy, every client shares the proxy address and therefore shares one limit.
 

@@ -80,12 +80,13 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	if addr == "" {
 		addr = defaultListen
 	}
-	protocol, err := protocolHandler(cfg, db)
+	metrics := newMetrics()
+	protocol, err := protocolHandler(cfg, db, metrics)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "serve: cannot register protocol endpoint")
 		return 1
 	}
-	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, newMetrics())
+	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, metrics)
 	server := newHTTPServer(addr, handler)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -126,10 +127,29 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	}
 }
 
-func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
+type userProfiles struct {
+	db *store.SQLStore
+}
+
+func (u userProfiles) LookupUser(ctx context.Context, sub string) (oidc.UserProfile, error) {
+	claims, err := u.db.LookupUserClaims(ctx, sub)
+	if err != nil {
+		return oidc.UserProfile{}, err
+	}
+	return oidc.UserProfile{
+		Name:          claims.Name,
+		Email:         claims.Email,
+		EmailVerified: claims.EmailVerified,
+	}, nil
+}
+
+func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, error) {
 	oidcHandler := oidc.New(oidc.Options{
 		Issuer:      cfg.Issuer,
+		Audience:    cfg.Audience,
 		Keys:        db,
+		Tokens:      db,
+		Users:       userProfiles{db: db},
 		CORSOrigins: cfg.CORS.AllowedOrigins,
 	})
 	masterKey, err := keys.ParseMasterKey(cfg.Keys.MasterKey)
@@ -138,15 +158,19 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 	}
 	defer keys.Zero(masterKey)
 	oauthOpts := oauth.Options{
-		Issuer:              cfg.Issuer,
-		Audience:            cfg.Audience,
-		Clients:             cfg.Resolver,
-		Codes:               db,
-		Tokens:              db,
-		Users:               db,
-		Signer:              keys.NewSigner(db, masterKey),
-		AccessTokenLifetime: cfg.AccessTokenLifetime,
-		TokenRateLimit:      cfg.TokenRateLimit,
+		Issuer:                  cfg.Issuer,
+		Audience:                cfg.Audience,
+		Clients:                 cfg.Resolver,
+		Codes:                   db,
+		Tokens:                  db,
+		Users:                   db,
+		Signer:                  keys.NewSigner(db, masterKey),
+		AccessTokenLifetime:     cfg.AccessTokenLifetime,
+		RefreshIdleLifetime:     cfg.RefreshIdleLifetime,
+		RefreshAbsoluteLifetime: cfg.RefreshAbsoluteLifetime,
+		TokenRateLimit:          cfg.TokenRateLimit,
+		Refresh:                 db,
+		OnRefreshReuse:          metrics.IncRefreshReuseDetections,
 	}
 	var connHandler *connectors.Handler
 	if len(cfg.Connectors) > 0 {
@@ -196,8 +220,15 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Kind:        oidc.Token,
 		Path:        "/token",
 		Handler:     oauthHandler,
-		GrantTypes:  []string{"authorization_code"},
+		GrantTypes:  []string{"authorization_code", "refresh_token"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
+	}); err != nil {
+		return nil, err
+	}
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:    oidc.Userinfo,
+		Path:    "/userinfo",
+		Handler: oidcHandler.UserinfoHandler(),
 	}); err != nil {
 		return nil, err
 	}

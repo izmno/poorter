@@ -188,6 +188,30 @@ func (s *SQLStore) DisableUsersByEmail(ctx context.Context, email string, now ti
 	return count, nil
 }
 
+// UserClaims is the profile data UserInfo may release for a subject.
+type UserClaims struct {
+	Name          string
+	Email         string
+	EmailVerified bool
+}
+
+// LookupUserClaims returns stored profile claims for sub. A missing user
+// returns a zero value and no error.
+func (s *SQLStore) LookupUserClaims(ctx context.Context, sub string) (UserClaims, error) {
+	user, err := s.GetUser(ctx, sub)
+	if errors.Is(err, ErrUserNotFound) {
+		return UserClaims{}, nil
+	}
+	if err != nil {
+		return UserClaims{}, err
+	}
+	return UserClaims{
+		Name:          user.DisplayName,
+		Email:         user.Email,
+		EmailVerified: user.EmailVerified,
+	}, nil
+}
+
 // UserActive reports whether id names an active user. found is false when
 // no user row exists, which leaves non-user subjects from earlier tests unchanged.
 func (s *SQLStore) UserActive(ctx context.Context, id string) (active bool, found bool, err error) {
