@@ -79,7 +79,7 @@ After a successful upstream sign-in, Poorter sets a `__Host-poorter_session` coo
 
 `post_logout_redirect_uri` is used only when it exactly matches a URI registered for that client. Otherwise Poorter shows a signed-out page and does not redirect. When `state` was sent and the redirect is used, `state` is added to the redirect.
 
-A `GET /logout` without a valid `id_token_hint` does not end a live session. Poorter shows a confirmation page, and the session ends only after a same-origin `POST` with the confirmation token.
+A `GET /logout` does not end a live session unless `id_token_hint` is a valid ID token whose subject is the session user. Otherwise Poorter shows a confirmation page, and the session ends only after a same-origin `POST` with the confirmation token. A confirmed `POST` that uses a registered `post_logout_redirect_uri` answers with `303` and `Location`.
 
 Refresh tokens stay valid after browser logout unless they are revoked separately.
 

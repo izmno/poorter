@@ -175,6 +175,76 @@ func TestOUT09RefreshTokensUnchanged(t *testing.T) {
 	}
 }
 
+func TestLogoutHintForOtherUserRequiresConfirmation(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newLogoutEnv(t, tc.driver)
+			cookie := env.insertSession(t)
+			hint := env.idTokenFor(t, "user-2")
+			rec := env.logoutGET(t, url.Values{
+				"id_token_hint":            {hint},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Location") != "" {
+				t.Fatalf("other-user hint redirected to %q", rec.Header().Get("Location"))
+			}
+			if !strings.Contains(rec.Body.String(), "Sign out of this browser?") {
+				t.Fatalf("expected confirmation page, body %s", rec.Body.String())
+			}
+			assertSessionLive(t, env, cookie)
+
+			confirm := env.confirmLogout(t, rec, url.Values{
+				"id_token_hint":            {hint},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie)
+			if confirm.Code != http.StatusSeeOther {
+				t.Fatalf("confirmed status = %d body %s", confirm.Code, confirm.Body.String())
+			}
+			if got := confirm.Header().Get("Location"); got != testPostLogout+"?state=xyz" {
+				t.Fatalf("Location = %q", got)
+			}
+			assertSessionRevoked(t, env, cookie)
+		})
+	}
+}
+
+func TestLogoutConfirmedPOSTRedirectsWith303(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newLogoutEnv(t, tc.driver)
+			cookie := env.insertSession(t)
+			rec := env.logoutGET(t, url.Values{
+				"client_id":                {testClientID},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie)
+			if rec.Header().Get("Location") != "" {
+				t.Fatalf("GET confirmation redirected to %q", rec.Header().Get("Location"))
+			}
+			assertSessionLive(t, env, cookie)
+
+			confirm := env.confirmLogout(t, rec, url.Values{
+				"client_id":                {testClientID},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie)
+			if confirm.Code != http.StatusSeeOther {
+				t.Fatalf("status = %d body %s", confirm.Code, confirm.Body.String())
+			}
+			if got := confirm.Header().Get("Location"); got != testPostLogout+"?state=xyz" {
+				t.Fatalf("Location = %q", got)
+			}
+			assertSessionRevoked(t, env, cookie)
+			assertSessionCookieCleared(t, confirm)
+		})
+	}
+}
+
 func TestLogoutGETWithoutHintRequiresConfirmation(t *testing.T) {
 	for _, tc := range oauthDSNs(t) {
 		t.Run(tc.driver, func(t *testing.T) {
@@ -324,12 +394,26 @@ func (e *logoutEnv) insertSession(t *testing.T) *http.Cookie {
 
 func (e *logoutEnv) idToken(t *testing.T) string {
 	t.Helper()
+	return e.idTokenFor(t, "user-1")
+}
+
+func (e *logoutEnv) idTokenFor(t *testing.T, subject string) string {
+	t.Helper()
+	prev := e.handler.signIn
+	e.handler.signIn = func(context.Context, *http.Request) (SignInResult, error) {
+		return SignInResult{Subject: subject}, nil
+	}
+	defer func() { e.handler.signIn = prev }()
 	code := e.issue(t, "scope=openid", "nonce="+testNonce)
 	rec := e.post(t, publicTokenForm(code, testVerifier))
 	assertTokenOK(t, rec)
 	idToken, _ := decodeTokenBody(t, rec)["id_token"].(string)
 	if idToken == "" {
 		t.Fatal("missing id_token")
+	}
+	_, claims := verifyJWT(t, e.tokenEnv, idToken)
+	if claims["sub"] != subject {
+		t.Fatalf("id token sub = %v, want %s", claims["sub"], subject)
 	}
 	return idToken
 }

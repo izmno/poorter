@@ -69,6 +69,7 @@ type logoutRequest struct {
 	duplicated    bool
 	hintValid     bool
 	hintClientID  string
+	hintSubject   string
 }
 
 func (h *Handler) serveLogout(w http.ResponseWriter, r *http.Request) {
@@ -89,15 +90,17 @@ func (h *Handler) serveLogout(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			req.hintValid = true
 			req.hintClientID = verified.ClientID
+			req.hintSubject = verified.Subject
 		}
 	}
 
-	sessionHash, sessionLive := h.lookupLogoutSession(r)
-	if r.Method == http.MethodGet && !req.hintValid && sessionLive {
+	sessionHash, session, sessionLive := h.lookupLogoutSession(r)
+	hintMatchesSession := req.hintValid && sessionLive && req.hintSubject != "" && req.hintSubject == session.UserID
+	if r.Method == http.MethodGet && sessionLive && !hintMatchesSession {
 		h.writeLogoutConfirm(w, r, req)
 		return
 	}
-	if r.Method == http.MethodPost && !req.hintValid && sessionLive {
+	if r.Method == http.MethodPost && sessionLive && !hintMatchesSession {
 		if !h.logoutCSRFValid(r, req.csrf) {
 			h.writeLogoutConfirm(w, r, req)
 			return
@@ -120,7 +123,11 @@ func (h *Handler) serveLogout(w http.ResponseWriter, r *http.Request) {
 		if req.hasState {
 			params.Set("state", req.state)
 		}
-		writeLogoutRedirect(w, target, params)
+		status := http.StatusFound
+		if r.Method == http.MethodPost {
+			status = http.StatusSeeOther
+		}
+		writeLogoutRedirect(w, target, params, status)
 		return
 	}
 	writeSignedOutPage(w)
@@ -161,26 +168,26 @@ func duplicatedLogoutParam(values url.Values) bool {
 	return false
 }
 
-func (h *Handler) lookupLogoutSession(r *http.Request) (string, bool) {
+func (h *Handler) lookupLogoutSession(r *http.Request) (string, store.Session, bool) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
-		return "", false
+		return "", store.Session{}, false
 	}
 	hash := store.HashSessionID(cookie.Value)
 	if h.sessions == nil {
-		return hash, false
+		return hash, store.Session{}, false
 	}
 	rec, err := h.sessions.GetSession(r.Context(), hash)
 	if err != nil {
 		if !errors.Is(err, store.ErrSessionNotFound) {
 			h.log("session lookup failed")
 		}
-		return hash, false
+		return hash, store.Session{}, false
 	}
 	if !sessionLive(rec, h.now(), h.sessionIdleLifetime, h.sessionAbsoluteLifetime) {
-		return hash, false
+		return hash, rec, false
 	}
-	return hash, true
+	return hash, rec, true
 }
 
 func sessionLive(rec store.Session, now time.Time, idle, absolute time.Duration) bool {
@@ -320,7 +327,7 @@ func (h *Handler) randomLogoutCSRF() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-func writeLogoutRedirect(w http.ResponseWriter, redirectURI string, params url.Values) {
+func writeLogoutRedirect(w http.ResponseWriter, redirectURI string, params url.Values, status int) {
 	if clients.ValidateRedirectURI(redirectURI) != nil {
 		writeSignedOutPage(w)
 		return
@@ -331,8 +338,19 @@ func writeLogoutRedirect(w http.ResponseWriter, redirectURI string, params url.V
 		return
 	}
 	setLogoutHeaders(w, false)
+	if status == http.StatusSeeOther {
+		w.Header().Set("Content-Security-Policy", logoutRedirectCSP(target))
+	}
 	w.Header().Set("Location", target)
-	w.WriteHeader(http.StatusFound)
+	w.WriteHeader(status)
+}
+
+func logoutRedirectCSP(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return errorPageCSP
+	}
+	return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action " + u.Scheme + "://" + u.Host
 }
 
 func writeSignedOutPage(w http.ResponseWriter) {
