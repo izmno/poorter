@@ -90,8 +90,9 @@ func startPages(t *testing.T, client clients.Client) *pageEnv {
 		Requests: st,
 		Sessions: st,
 		Users:    st,
-		Clients:  resolver,
-		Now:      func() time.Time { return now },
+		Clients:      resolver,
+		Fingerprints: st,
+		Now:          func() time.Time { return now },
 	})
 	oauthHandler := oauth.New(oauth.Options{
 		Issuer:           testIssuer,

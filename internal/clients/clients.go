@@ -27,6 +27,9 @@ type Client struct {
 	ResponseTypes          []string
 	PostLogoutRedirectURIs []string
 	CIMD                   bool
+	// KeyMaterial is the canonical public key material from a CIMD document.
+	// Version 1 refuses jwks and jwks_uri, so this is empty for current clients.
+	KeyMaterial string
 }
 
 // Registry is the set of static clients fixed at startup.
