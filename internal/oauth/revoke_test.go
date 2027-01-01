@@ -191,16 +191,20 @@ func TestREVConcurrentRefreshAndRevoke(t *testing.T) {
 			r1 := exchangeOffline(t, env)["refresh_token"].(string)
 
 			var wg sync.WaitGroup
+			refreshDone := make(chan *httptest.ResponseRecorder, 1)
+			revokeDone := make(chan *httptest.ResponseRecorder, 1)
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				_ = env.post(t, refreshForm(r1, testClientID, ""))
+				refreshDone <- postForm(env.handler, tokenPath, refreshForm(r1, testClientID, ""))
 			}()
 			go func() {
 				defer wg.Done()
-				assertRevokeOK(t, env.revoke(t, revokeForm(r1, testClientID, "")))
+				revokeDone <- postForm(env.handler, revokePath, revokeForm(r1, testClientID, ""))
 			}()
 			wg.Wait()
+			<-refreshDone
+			assertRevokeOK(t, <-revokeDone)
 
 			listed, err := env.store.ListRefreshTokens(context.Background())
 			if err != nil {
@@ -259,6 +263,29 @@ func TestPublicClientRevokeWithClientID(t *testing.T) {
 	assertRevokeOK(t, env.revoke(t, revokeForm(r1, testClientID, "")))
 }
 
+func postForm(h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func userinfoStatus(t *testing.T, env *tokenEnv, access string) int {
+	t.Helper()
+	h := oidc.New(oidc.Options{
+		Issuer:   testIssuer,
+		Audience: testAudience,
+		Keys:     env.store,
+		Tokens:   env.store,
+	})
+	req := httptest.NewRequest(http.MethodGet, "/userinfo", nil)
+	req.Header.Set("Authorization", "Bearer "+access)
+	rec := httptest.NewRecorder()
+	h.UserinfoHandler().ServeHTTP(rec, req)
+	return rec.Code
+}
+
 func (e *tokenEnv) revoke(t *testing.T, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	return e.revokeTo(t, e.handler, form)
@@ -313,6 +340,79 @@ func TestREV02PublicClientSecretRejected(t *testing.T) {
 	form := revokeForm("unknown-value", testClientID, "")
 	form.Set("client_secret", "anything")
 	assertTokenError(t, env.revoke(t, form), http.StatusUnauthorized, "invalid_client")
+}
+
+func TestRevokeAccessTokenWithoutRefreshGrant(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newTokenEnv(t, tc.driver, nil)
+			code := env.issue(t, "scope="+url.QueryEscape("openid"), "nonce="+testNonce)
+			issued := env.post(t, publicTokenForm(code, testVerifier))
+			assertTokenOK(t, issued)
+			access := decodeTokenBody(t, issued)["access_token"].(string)
+			jti, _ := verifyAccessToken(t, env, access)["jti"].(string)
+			if userinfoStatus(t, env, access) != http.StatusOK {
+				t.Fatal("userinfo refused a live access token")
+			}
+
+			assertRevokeOK(t, env.revoke(t, revokeForm(access, testClientID, "refresh_token")))
+			assertAccessRevoked(t, env, jti)
+			if userinfoStatus(t, env, access) != http.StatusUnauthorized {
+				t.Fatal("userinfo accepted a revoked access token")
+			}
+			stored, err := env.store.GetAccessToken(context.Background(), jti)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stored.RevokedAt.IsZero() {
+				t.Fatal("revoked access token record has no revoked_at")
+			}
+		})
+	}
+}
+
+func TestRevokeAccessTokenRevokesRefreshGrant(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newTokenEnv(t, tc.driver, nil)
+			issued := exchangeOffline(t, env)
+			access := issued["access_token"].(string)
+			refresh := issued["refresh_token"].(string)
+			jti, _ := verifyAccessToken(t, env, access)["jti"].(string)
+
+			assertRevokeOK(t, env.revoke(t, revokeForm(access, testClientID, "refresh_token")))
+			assertAccessRevoked(t, env, jti)
+			assertTokenError(t, env.post(t, refreshForm(refresh, testClientID, "")), http.StatusBadRequest, "invalid_grant")
+		})
+	}
+}
+
+func TestRevokeCrossClientAccessTokenLeavesGrant(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newTokenEnv(t, tc.driver, append(publicClients(), clients.Client{
+				ID:           "other-app",
+				RedirectURIs: []string{testRedirect},
+			}))
+			issued := exchangeOffline(t, env)
+			access := issued["access_token"].(string)
+			refresh := issued["refresh_token"].(string)
+			jti, _ := verifyAccessToken(t, env, access)["jti"].(string)
+
+			assertRevokeOK(t, env.revoke(t, revokeForm(access, "other-app", "access_token")))
+			revoked, err := env.store.AccessTokenRevoked(context.Background(), jti)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if revoked {
+				t.Fatal("another client revoked an access token")
+			}
+			if userinfoStatus(t, env, access) != http.StatusOK {
+				t.Fatal("cross-client revoke disabled userinfo")
+			}
+			assertTokenOK(t, env.post(t, refreshForm(refresh, testClientID, "")))
+		})
+	}
 }
 
 func TestRevokeRateLimitAndMethod(t *testing.T) {

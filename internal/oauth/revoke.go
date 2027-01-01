@@ -2,9 +2,12 @@ package oauth
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/izmno/poorter/internal/store"
 )
@@ -48,27 +51,91 @@ func (h *Handler) serveRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := h.refresh.GetRefreshToken(r.Context(), HashRefreshToken(token))
-	if err != nil {
-		if errors.Is(err, store.ErrRefreshTokenNotFound) {
-			writeRevokeOK(w)
-			return
-		}
+	grantID, ownerID, found, lookupErr := h.lookupRevocationTarget(r, token)
+	if lookupErr != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
 	}
-	if rec.ClientID != client.ID {
+	if !found || ownerID != client.ID {
 		writeRevokeOK(w)
 		return
 	}
 
 	persistCtx := context.WithoutCancel(r.Context())
-	if err := h.refresh.RevokeRefreshGrant(persistCtx, rec.GrantID, h.now()); err != nil {
+	if err := h.refresh.RevokeRefreshGrant(persistCtx, grantID, h.now()); err != nil {
 		h.log("refresh grant revocation failed")
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
 	}
 	writeRevokeOK(w)
+}
+
+func (h *Handler) lookupRevocationTarget(r *http.Request, token string) (grantID, ownerID string, found bool, err error) {
+	rec, refreshErr := h.refresh.GetRefreshToken(r.Context(), HashRefreshToken(token))
+	if refreshErr == nil {
+		return rec.GrantID, rec.ClientID, true, nil
+	}
+	if !errors.Is(refreshErr, store.ErrRefreshTokenNotFound) {
+		return "", "", false, refreshErr
+	}
+	return h.lookupAccessTokenGrant(r, token)
+}
+
+func (h *Handler) lookupAccessTokenGrant(r *http.Request, token string) (grantID, ownerID string, found bool, err error) {
+	if h.tokens == nil {
+		return "", "", false, nil
+	}
+	jti, ok := accessTokenJTI(token)
+	if !ok {
+		return "", "", false, nil
+	}
+	access, getErr := h.tokens.GetAccessToken(r.Context(), jti)
+	if getErr != nil {
+		if errors.Is(getErr, store.ErrAccessTokenNotFound) {
+			return "", "", false, nil
+		}
+		return "", "", false, getErr
+	}
+	owner, ownerErr := h.grantClientID(r, access.CodeHash)
+	if ownerErr != nil {
+		return "", "", false, ownerErr
+	}
+	if owner == "" {
+		return "", "", false, nil
+	}
+	return access.CodeHash, owner, true, nil
+}
+
+func (h *Handler) grantClientID(r *http.Request, grantID string) (string, error) {
+	if grantID == "" || h.codes == nil {
+		return "", nil
+	}
+	rec, err := h.codes.GetAuthorizationCode(r.Context(), grantID)
+	if err != nil {
+		if errors.Is(err, store.ErrAuthorizationCodeNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	return rec.ClientID, nil
+}
+
+func accessTokenJTI(token string) (string, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+	var claims struct {
+		JTI string `json:"jti"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.JTI == "" {
+		return "", false
+	}
+	return claims.JTI, true
 }
 
 func duplicatedRevokeParam(form map[string][]string) bool {

@@ -64,9 +64,11 @@ type CodeStore interface {
 	GetAuthorizationCode(ctx context.Context, codeHash string) (store.AuthorizationCode, error)
 }
 
-// TokenStore records issued access tokens and revokes them after a code replay.
+// TokenStore records issued access tokens and revokes them after a code replay
+// or a revocation request.
 type TokenStore interface {
 	InsertAccessToken(ctx context.Context, rec store.AccessToken) error
+	GetAccessToken(ctx context.Context, jti string) (store.AccessToken, error)
 	RevokeAccessTokensForCode(ctx context.Context, codeHash string, now time.Time) error
 	AccessTokenRevoked(ctx context.Context, jti string) (bool, error)
 }
