@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/consent"
 	"github.com/izmno/poorter/internal/fetch"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
@@ -240,14 +241,6 @@ func (h *Handler) BeginSignIn(w http.ResponseWriter, r *http.Request, pending oa
 		writeErrorPage(w, http.StatusBadRequest)
 		return
 	}
-	if !oauth.ConsentAllows(pending.Client) {
-		if h.completer != nil {
-			h.completer.RedirectAuthorizationError(w, pending, "consent_required", "consent is required")
-			return
-		}
-		writeErrorPage(w, http.StatusBadRequest)
-		return
-	}
 	if h.continueSession(w, r, pending) {
 		return
 	}
@@ -411,10 +404,14 @@ func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Con
 	if authTime.IsZero() {
 		authTime = h.now()
 	}
-	if err := h.issueSession(w, r, user.ID, authTime); err != nil {
+	sessionHash, err := h.issueSession(w, r, user.ID, authTime)
+	if err != nil {
 		h.log.Printf("session create failed")
 		writeErrorPage(w, http.StatusBadRequest)
 		return
+	}
+	if sessionHash != "" {
+		r = r.WithContext(consent.WithSessionHash(r.Context(), sessionHash))
 	}
 	h.completer.CompleteAuthorization(w, r, pending, user.ID, authTime)
 }
@@ -508,32 +505,34 @@ func (h *Handler) continueSession(w http.ResponseWriter, r *http.Request, pendin
 	if authTime.IsZero() {
 		authTime = rec.CreatedAt
 	}
+	r = r.WithContext(consent.WithSessionHash(r.Context(), rec.SessionHash))
 	h.completer.CompleteAuthorization(w, r, pending, rec.UserID, authTime)
 	return true
 }
 
-func (h *Handler) issueSession(w http.ResponseWriter, r *http.Request, userID string, authTime time.Time) error {
+func (h *Handler) issueSession(w http.ResponseWriter, r *http.Request, userID string, authTime time.Time) (string, error) {
 	if h.sessions == nil {
-		return nil
+		return "", nil
 	}
 	now := h.now()
 	if cookie, err := r.Cookie(sessionCookie); err == nil && cookie.Value != "" {
 		if err := h.sessions.RevokeSession(r.Context(), store.HashSessionID(cookie.Value), now); err != nil {
-			return err
+			return "", err
 		}
 	}
 	id, err := randomSessionID(h.randRead)
 	if err != nil {
-		return err
+		return "", err
 	}
+	sessionHash := store.HashSessionID(id)
 	if err := h.sessions.InsertSession(r.Context(), store.Session{
-		SessionHash: store.HashSessionID(id),
+		SessionHash: sessionHash,
 		UserID:      userID,
 		CreatedAt:   now,
 		LastUsedAt:  now,
 		AuthTime:    authTime,
 	}); err != nil {
-		return err
+		return "", err
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
@@ -544,7 +543,7 @@ func (h *Handler) issueSession(w http.ResponseWriter, r *http.Request, userID st
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(h.sessionAbsoluteLifetime.Seconds()),
 	})
-	return nil
+	return sessionHash, nil
 }
 
 func randomSessionID(randRead func([]byte) (int, error)) (string, error) {

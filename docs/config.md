@@ -30,7 +30,7 @@ signup:
 
 `poorter user create --email`, `poorter user invite --email`, and `poorter user disable --id` or `--email` create a user, create an invite, and disable a user. Inviting the same email twice keeps one invite.
 
-Until a consent screen is implemented, Poorter issues an authorization code only for an operator-listed static client. Any other client, including a CIMD client, is redirected to its validated redirect URI with `error=consent_required`. That decision lives in `oauth.ConsentAllows`, which a later consent screen replaces.
+After sign-in, an operator-listed static client receives an authorization code without a consent page. Any other client, including a CIMD client, sees a consent page that names the client, the requested scopes, and the resource. The page is submitted with `POST /consent` and a CSRF token bound to the browser session and the pending request. Approving redirects to the client with a code. Denying redirects with `error=access_denied`. Consent is not remembered: the same user sees the page again on the next authorization.
 
 ## Tokens
 
