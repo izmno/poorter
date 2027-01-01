@@ -31,12 +31,11 @@ const (
 )
 
 type tokenSuccessBody struct {
-	AccessToken  string `json:"access_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int64  `json:"expires_in"`
-	RefreshToken string `json:"refresh_token,omitempty"`
-	IDToken      string `json:"id_token,omitempty"`
-	Scope        string `json:"scope"`
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	ExpiresIn   int64  `json:"expires_in"`
+	IDToken     string `json:"id_token,omitempty"`
+	Scope       string `json:"scope"`
 }
 
 type tokenErrorBody struct {
@@ -70,7 +69,7 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
 	}
-	if grantType != "authorization_code" && grantType != "refresh_token" {
+	if grantType != "authorization_code" {
 		writeTokenError(w, http.StatusBadRequest, "unsupported_grant_type", false)
 		return
 	}
@@ -78,10 +77,6 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 	client, usedBasic, authErr := h.authenticateTokenClient(r)
 	if authErr != "" {
 		writeTokenError(w, http.StatusUnauthorized, "invalid_client", usedBasic)
-		return
-	}
-	if grantType == "refresh_token" {
-		h.serveRefresh(w, r, client)
 		return
 	}
 
@@ -200,79 +195,11 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	refreshToken, err := h.issueRefreshToken(r.Context(), consumed.Subject, client.ID, consumed.Scope, consumed.Nonce, now)
-	if err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
-		return
-	}
-
 	body := tokenSuccessBody{
-		AccessToken:  accessToken,
-		TokenType:    "Bearer",
-		ExpiresIn:    expiresIn,
-		RefreshToken: refreshToken,
-		Scope:        consumed.Scope,
-	}
-	if idToken != "" {
-		body.IDToken = idToken
-	}
-	writeTokenJSON(w, http.StatusOK, body)
-}
-
-func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request, client clients.Client) {
-	refresh, hasRefresh := formValue(r.PostForm, "refresh_token")
-	if !hasRefresh || refresh == "" {
-		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
-		return
-	}
-	if h.refresh == nil {
-		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
-		return
-	}
-	now := h.now()
-	rec, err := h.refresh.GetRefreshToken(r.Context(), HashCode(refresh))
-	if err != nil {
-		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
-		return
-	}
-	if !rec.RevokedAt.IsZero() || !rec.ExpiresAt.After(now) || rec.ClientID != client.ID {
-		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
-		return
-	}
-	if refused, err := h.subjectDisabled(r.Context(), rec.UserID); err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
-		return
-	} else if refused {
-		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
-		return
-	}
-	if err := h.refresh.RevokeRefreshToken(r.Context(), rec.TokenHash, now); err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
-		return
-	}
-	code := store.AuthorizationCode{
-		Subject:  rec.UserID,
-		Scope:    rec.Scope,
-		Nonce:    rec.Nonce,
-		IssuedAt: rec.IssuedAt,
-		AuthTime: rec.IssuedAt,
-	}
-	accessToken, idToken, _, expiresIn, err := h.issueTokens(r, code, client.ID, now)
-	if err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
-		return
-	}
-	next, err := h.issueRefreshToken(r.Context(), rec.UserID, client.ID, rec.Scope, rec.Nonce, now)
-	if err != nil {
-		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
-		return
-	}
-	body := tokenSuccessBody{
-		AccessToken:  accessToken,
-		TokenType:    "Bearer",
-		ExpiresIn:    expiresIn,
-		RefreshToken: next,
-		Scope:        rec.Scope,
+		AccessToken: accessToken,
+		TokenType:   "Bearer",
+		ExpiresIn:   expiresIn,
+		Scope:       consumed.Scope,
 	}
 	if idToken != "" {
 		body.IDToken = idToken
@@ -289,28 +216,6 @@ func (h *Handler) subjectDisabled(ctx context.Context, subject string) (bool, er
 		return false, err
 	}
 	return found && !active, nil
-}
-
-func (h *Handler) issueRefreshToken(ctx context.Context, userID, clientID, scope, nonce string, now time.Time) (string, error) {
-	if h.refresh == nil {
-		return "", nil
-	}
-	token, err := h.randomCode()
-	if err != nil {
-		return "", err
-	}
-	if err := h.refresh.InsertRefreshToken(ctx, store.RefreshToken{
-		TokenHash: HashCode(token),
-		UserID:    userID,
-		ClientID:  clientID,
-		Scope:     scope,
-		Nonce:     nonce,
-		IssuedAt:  now,
-		ExpiresAt: now.Add(14 * 24 * time.Hour),
-	}); err != nil {
-		return "", err
-	}
-	return token, nil
 }
 
 func (h *Handler) authenticateTokenClient(r *http.Request) (clients.Client, bool, string) {
@@ -467,7 +372,7 @@ func pkceUnreserved(c byte) bool {
 
 func duplicatedTokenParam(form map[string][]string) bool {
 	for _, key := range []string{
-		"grant_type", "code", "redirect_uri", "client_id", "client_secret", "code_verifier", "refresh_token",
+		"grant_type", "code", "redirect_uri", "client_id", "client_secret", "code_verifier",
 	} {
 		if len(form[key]) > 1 {
 			return true

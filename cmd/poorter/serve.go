@@ -143,7 +143,6 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Clients:             cfg.Resolver,
 		Codes:               db,
 		Tokens:              db,
-		Refresh:             db,
 		Users:               db,
 		Signer:              keys.NewSigner(db, masterKey),
 		AccessTokenLifetime: cfg.AccessTokenLifetime,
@@ -197,7 +196,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Kind:        oidc.Token,
 		Path:        "/token",
 		Handler:     oauthHandler,
-		GrantTypes:  []string{"authorization_code", "refresh_token"},
+		GrantTypes:  []string{"authorization_code"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
 	}); err != nil {
 		return nil, err

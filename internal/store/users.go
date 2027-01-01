@@ -141,7 +141,7 @@ func (s *SQLStore) FindUsersByEmail(ctx context.Context, email string) ([]User, 
 	return out, nil
 }
 
-// DisableUser marks the user disabled and revokes that user's refresh tokens.
+// DisableUser marks the user disabled.
 func (s *SQLStore) DisableUser(ctx context.Context, id string, now time.Time) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -160,9 +160,6 @@ func (s *SQLStore) DisableUser(ctx context.Context, id string, now time.Time) er
 		if _, err := s.GetUser(ctx, id); err != nil {
 			return err
 		}
-	}
-	if err := s.RevokeRefreshTokensForUser(ctx, id, now); err != nil {
-		return err
 	}
 	return nil
 }

@@ -66,6 +66,10 @@ func (s *SQLStore) resolveSignIn(ctx context.Context, req SignInRequest, attempt
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		if isBusy(err) {
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+			return s.resolveSignIn(ctx, req, attempt+1)
+		}
 		return User{}, sanitizeError(fmt.Errorf("cannot start sign-in: %w", err), s.dsn)
 	}
 	committed := false
@@ -77,14 +81,19 @@ func (s *SQLStore) resolveSignIn(ctx context.Context, req SignInRequest, attempt
 
 	user, err := s.resolveSignInTx(ctx, tx, req)
 	if err != nil {
-		if err == errRetrySignIn {
+		if err == errRetrySignIn || isBusy(err) {
 			_ = tx.Rollback()
 			committed = true
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
 			return s.resolveSignIn(ctx, req, attempt+1)
 		}
 		return User{}, err
 	}
 	if err := tx.Commit(); err != nil {
+		if isBusy(err) {
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+			return s.resolveSignIn(ctx, req, attempt+1)
+		}
 		return User{}, sanitizeError(fmt.Errorf("cannot finish sign-in: %w", err), s.dsn)
 	}
 	committed = true
@@ -266,6 +275,16 @@ func emailListed(email string, allowed []string) bool {
 		}
 	}
 	return false
+}
+
+func isBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "busy")
 }
 
 func domainListed(email string, allowed []string) bool {
