@@ -54,6 +54,13 @@ func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
+	if refused, err := h.subjectDisabled(r.Context(), rec.Subject); err != nil {
+		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+		return
+	} else if refused {
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+		return
+	}
 
 	scope := rec.Scope
 	if requested, hasScope := formValue(r.PostForm, "scope"); hasScope && strings.TrimSpace(requested) != "" {
