@@ -420,19 +420,20 @@ func newLogoutEnvAt(t *testing.T, driver string, now func() time.Time) *logoutEn
 		clock = func() time.Time { return env.now }
 	}
 	opts := Options{
-		Issuer:           testIssuer,
-		Audience:         testAudience,
-		AllowedResources: testAllowedResources,
-		Clients:          resolver,
-		Codes:            st,
-		Tokens:           st,
-		Users:            st,
-		IssueGuard:       st,
-		Refresh:          st,
-		Keys:             st,
-		Signer:           keys.NewSigner(st, master),
-		Sessions:         st,
-		Now:              clock,
+		Issuer:             testIssuer,
+		Audience:           testAudience,
+		AllowedResources:   testAllowedResources,
+		Clients:            resolver,
+		Codes:              st,
+		Tokens:             st,
+		Users:              st,
+		IssueGuard:         st,
+		Refresh:            st,
+		Keys:               st,
+		Signer:             keys.NewSigner(st, master),
+		Sessions:           st,
+		Now:                clock,
+		AuthorizeRateLimit: 10000,
 		SignIn: func(context.Context, *http.Request) (SignInResult, error) {
 			return SignInResult{Subject: "user-1"}, nil
 		},

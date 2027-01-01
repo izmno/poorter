@@ -8,15 +8,13 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
 	"github.com/izmno/poorter/internal/web"
@@ -27,9 +25,6 @@ const (
 	sessionCookie   = "__Host-poorter_session"
 	requestLifetime = 10 * time.Minute
 	secretBytes     = 32
-	maxBodyBytes    = 8 << 10
-	defaultRate     = 60
-	maxTrackedIPs   = 4096
 )
 
 type sessionCtxKey struct{}
@@ -89,6 +84,8 @@ type Options struct {
 	SessionIdleLifetime     time.Duration
 	SessionAbsoluteLifetime time.Duration
 	RateLimit               int
+	BodyLimit               int64
+	TrustedProxies          []string
 	Now                     func() time.Time
 	RandRead                func([]byte) (int, error)
 	Log                     func(msg string)
@@ -104,7 +101,7 @@ type Handler struct {
 	finisher                Finisher
 	sessionIdleLifetime     time.Duration
 	sessionAbsoluteLifetime time.Duration
-	limiter                 *ipLimiter
+	gate                    limit.Gate
 	now                     func() time.Time
 	randRead                func([]byte) (int, error)
 	log                     func(msg string)
@@ -131,7 +128,15 @@ func New(opts Options) *Handler {
 	}
 	rate := opts.RateLimit
 	if rate <= 0 {
-		rate = defaultRate
+		rate = limit.DefaultConsentRate
+	}
+	body := opts.BodyLimit
+	if body <= 0 {
+		body = limit.DefaultBody
+	}
+	proxies, err := limit.ParseProxies(opts.TrustedProxies)
+	if err != nil {
+		proxies = &limit.Proxies{}
 	}
 	logf := opts.Log
 	if logf == nil {
@@ -145,11 +150,16 @@ func New(opts Options) *Handler {
 		clients:                 opts.Clients,
 		sessionIdleLifetime:     idle,
 		sessionAbsoluteLifetime: absolute,
-		limiter:                 newIPLimiter(rate, time.Minute),
 		now:                     now,
 		randRead:                randRead,
 		log:                     logf,
 		mux:                     http.NewServeMux(),
+	}
+	h.gate = limit.Gate{
+		Limiter: limit.NewLimiter(rate, limit.Window),
+		Body:    body,
+		Proxies: proxies,
+		Now:     h.now,
 	}
 	h.mux.HandleFunc(consentPath, h.serveConsent)
 	if prefix := issuerPath(h.issuer); prefix != "" {
@@ -276,12 +286,19 @@ func (h *Handler) serveConsent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if ok, retry := h.limiter.allow(clientIP(r), h.now()); !ok {
-		w.Header().Set("Retry-After", retryAfter(retry))
+	result, retry := h.gate.Check(w, r)
+	switch result {
+	case limit.TooManyRequests:
+		w.Header().Set("Retry-After", limit.RetryAfter(retry))
 		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
+	case limit.BodyTooLarge:
+		http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+		return
+	case limit.BodyUnreadable:
+		writeErrorPage(w)
+		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		writeErrorPage(w)
 		return
@@ -507,91 +524,4 @@ func issuerPath(issuer string) string {
 		return ""
 	}
 	return path
-}
-
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
-func retryAfter(d time.Duration) string {
-	sec := int(d.Seconds())
-	if sec < 1 {
-		sec = 1
-	}
-	return strconv.Itoa(sec)
-}
-
-type ipLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	maxIPs int
-	hits   map[string][]time.Time
-	order  []string
-}
-
-func newIPLimiter(limit int, window time.Duration) *ipLimiter {
-	return &ipLimiter{
-		limit:  limit,
-		window: window,
-		maxIPs: maxTrackedIPs,
-		hits:   map[string][]time.Time{},
-	}
-}
-
-func (l *ipLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
-	if l == nil {
-		return true, 0
-	}
-	if ip == "" {
-		ip = "unknown"
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	cutoff := now.Add(-l.window)
-	kept := l.hits[ip][:0]
-	for _, hit := range l.hits[ip] {
-		if hit.After(cutoff) {
-			kept = append(kept, hit)
-		}
-	}
-	if _, seen := l.hits[ip]; !seen {
-		l.rememberLocked(ip)
-	}
-	if len(kept) >= l.limit {
-		l.hits[ip] = kept
-		retry := l.window - now.Sub(kept[0])
-		if retry < time.Second {
-			retry = time.Second
-		}
-		return false, retry
-	}
-	l.hits[ip] = append(kept, now)
-	if len(l.hits) > l.maxIPs {
-		l.evictOldestLocked()
-	}
-	return true, 0
-}
-
-func (l *ipLimiter) rememberLocked(ip string) {
-	l.order = append(l.order, ip)
-	for len(l.hits) >= l.maxIPs && len(l.order) > 0 {
-		l.evictOldestLocked()
-	}
-}
-
-func (l *ipLimiter) evictOldestLocked() {
-	for len(l.order) > 0 {
-		oldest := l.order[0]
-		l.order = l.order[1:]
-		if _, ok := l.hits[oldest]; !ok {
-			continue
-		}
-		delete(l.hits, oldest)
-		return
-	}
 }

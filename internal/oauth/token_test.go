@@ -18,6 +18,7 @@ import (
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/keys"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
 )
@@ -443,7 +444,7 @@ func TestRedirectURIOptionalWhenAuthorizeOmittedIt(t *testing.T) {
 
 func TestTokenRateLimitRejectsExcessWithoutClientLookup(t *testing.T) {
 	env := newTokenEnv(t, store.DriverSQLite, nil)
-	env.handler.limiter = newIPLimiter(1, time.Minute)
+	env.handler.tokenGate.Limiter = limit.NewLimiter(1, time.Minute)
 	first := env.post(t, url.Values{"grant_type": {"password"}})
 	assertTokenError(t, first, http.StatusBadRequest, "unsupported_grant_type")
 	second := env.post(t, url.Values{"grant_type": {"password"}, "client_id": {"https://client.example.com/oauth.json"}})
@@ -522,6 +523,7 @@ func newTokenEnvAt(t *testing.T, driver string, list []clients.Client, now func(
 		Signer:              keys.NewSigner(st, master),
 		AccessTokenLifetime: lifetime,
 		Now:                 now,
+		AuthorizeRateLimit:  10000,
 		SignIn: func(context.Context, *http.Request) (SignInResult, error) {
 			return SignInResult{Subject: "user-1", AuthTime: env.authTime}, nil
 		},

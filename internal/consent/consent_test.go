@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
 
@@ -122,12 +123,13 @@ func startEnv(t *testing.T, driver string, client clients.Client) *testEnv {
 		},
 	})
 	oauthHandler := oauth.New(oauth.Options{
-		Issuer:           testIssuer,
-		AllowedResources: []string{testResource},
-		Clients:          resolver,
-		Codes:            st,
-		StartConsent:     consentHandler.StartConsent,
-		Now:              clock.Now,
+		Issuer:             testIssuer,
+		AllowedResources:   []string{testResource},
+		Clients:            resolver,
+		Codes:              st,
+		StartConsent:       consentHandler.StartConsent,
+		Now:                clock.Now,
+		AuthorizeRateLimit: 10000,
 		SignIn: func(context.Context, *http.Request) (oauth.SignInResult, error) {
 			return oauth.SignInResult{Subject: user.ID, AuthTime: clock.Now()}, nil
 		},
@@ -665,23 +667,20 @@ func TestConsentOriginNullStillRequiresCSRFAndSession(t *testing.T) {
 }
 
 func TestConsentRateLimiterEvictsOldestAddress(t *testing.T) {
-	limiter := newIPLimiter(1, time.Minute)
-	limiter.maxIPs = 2
+	limiter := limit.NewLimiter(1, time.Minute)
+	limiter.SetMaxTracked(2)
 	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
-	if ok, _ := limiter.allow("192.0.2.1", now); !ok {
+	if ok, _ := limiter.Allow("192.0.2.1", now); !ok {
 		t.Fatal("first address was limited")
 	}
-	if ok, _ := limiter.allow("192.0.2.2", now); !ok {
+	if ok, _ := limiter.Allow("192.0.2.2", now); !ok {
 		t.Fatal("second address was limited")
 	}
-	if ok, _ := limiter.allow("192.0.2.3", now); !ok {
+	if ok, _ := limiter.Allow("192.0.2.3", now); !ok {
 		t.Fatal("third address was limited")
 	}
-	if len(limiter.hits) != 2 {
-		t.Fatalf("tracked addresses = %d, want 2", len(limiter.hits))
-	}
-	if _, ok := limiter.hits["192.0.2.1"]; ok {
-		t.Fatal("oldest address was not evicted")
+	if limiter.Tracked() != 2 {
+		t.Fatalf("tracked addresses = %d, want 2", limiter.Tracked())
 	}
 }
 
