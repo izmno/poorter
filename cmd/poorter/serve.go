@@ -146,6 +146,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Clients:                 cfg.Resolver,
 		Codes:                   db,
 		Tokens:                  db,
+		Keys:                    db,
 		Signer:                  keys.NewSigner(db, masterKey),
 		AccessTokenLifetime:     cfg.AccessTokenLifetime,
 		RefreshIdleLifetime:     cfg.RefreshIdleLifetime,

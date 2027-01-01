@@ -88,6 +88,11 @@ type ClientResolver interface {
 	Resolve(ctx context.Context, clientID string) (clients.Client, error)
 }
 
+// PublishedKeyStore loads the public signing keys used to verify access tokens.
+type PublishedKeyStore interface {
+	ListPublishedKeyRecords(ctx context.Context) ([]store.PublishedKeyRecord, error)
+}
+
 // TokenSigner signs compact JWTs with the active signing key.
 type TokenSigner interface {
 	CurrentKey(ctx context.Context) (kid, alg string, err error)
@@ -147,6 +152,7 @@ type Options struct {
 	Clients                 ClientResolver
 	Codes                   CodeStore
 	Tokens                  TokenStore
+	Keys                    PublishedKeyStore
 	Signer                  TokenSigner
 	SignIn                  SignInFunc
 	BeginSignIn             BeginSignInFunc
@@ -170,6 +176,7 @@ type Handler struct {
 	codes                    CodeStore
 	tokens                   TokenStore
 	refresh                  RefreshStore
+	keys                     PublishedKeyStore
 	signer                   TokenSigner
 	signIn                   SignInFunc
 	beginSignIn              BeginSignInFunc
@@ -229,6 +236,7 @@ func New(opts Options) *Handler {
 		codes:                   opts.Codes,
 		tokens:                  opts.Tokens,
 		refresh:                 opts.Refresh,
+		keys:                    opts.Keys,
 		signer:                  opts.Signer,
 		signIn:                  opts.SignIn,
 		beginSignIn:             opts.BeginSignIn,

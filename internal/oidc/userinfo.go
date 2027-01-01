@@ -47,14 +47,15 @@ type accessTokenHeader struct {
 }
 
 type accessTokenClaims struct {
-	Iss   string          `json:"iss"`
-	Sub   string          `json:"sub"`
-	Aud   json.RawMessage `json:"aud"`
-	Exp   *float64        `json:"exp"`
-	Iat   *float64        `json:"iat"`
-	Nbf   *float64        `json:"nbf"`
-	JTI   string          `json:"jti"`
-	Scope string          `json:"scope"`
+	Iss      string          `json:"iss"`
+	Sub      string          `json:"sub"`
+	Aud      json.RawMessage `json:"aud"`
+	Exp      *float64        `json:"exp"`
+	Iat      *float64        `json:"iat"`
+	Nbf      *float64        `json:"nbf"`
+	JTI      string          `json:"jti"`
+	Scope    string          `json:"scope"`
+	ClientID string          `json:"client_id"`
 }
 
 func (h *Handler) serveUserinfo(w http.ResponseWriter, r *http.Request) {
@@ -149,58 +150,22 @@ var errUserinfoUnavailable = errors.New("userinfo unavailable")
 var errInvalidAccessToken = errors.New("invalid access token")
 
 func (h *Handler) validateAccessToken(ctx context.Context, raw string) (accessTokenClaims, error) {
-	header, claims, signingInput, sig, err := parseCompactJWT(raw)
+	verified, err := VerifyAccessToken(ctx, AccessTokenVerification{
+		Issuer:      h.issuer,
+		Audience:    h.audience,
+		Keys:        h.keys,
+		Now:         h.now(),
+		Overlap:     h.overlap,
+		CheckExpiry: true,
+	}, raw)
 	if err != nil {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if header.Typ != accessTokenType {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if header.Alg == "" || strings.EqualFold(header.Alg, "none") || header.Kid == "" {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if len(header.Crit) > 0 && string(header.Crit) != "null" {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-
-	key, err := h.publishedKey(ctx, header.Kid)
-	if err != nil {
-		if errors.Is(err, errUserinfoUnavailable) {
-			return accessTokenClaims{}, err
-		}
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if header.Alg != key.alg {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if err := verifyJWTSignature(key, header.Alg, signingInput, sig); err != nil {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-
-	now := h.now()
-	if claims.Iss != strings.TrimRight(h.issuer, "/") {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if !audienceContains(claims.Aud, h.audience) {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if claims.Sub == "" || claims.JTI == "" || claims.Exp == nil {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if !now.Before(unixTime(*claims.Exp)) {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if claims.Nbf != nil && now.Add(futureClockSkew).Before(unixTime(*claims.Nbf)) {
-		return accessTokenClaims{}, errInvalidAccessToken
-	}
-	if claims.Iat != nil && now.Add(futureClockSkew).Before(unixTime(*claims.Iat)) {
-		return accessTokenClaims{}, errInvalidAccessToken
+		return accessTokenClaims{}, err
 	}
 
 	if h.tokens == nil {
 		return accessTokenClaims{}, errUserinfoUnavailable
 	}
-	revoked, err := h.tokens.AccessTokenRevoked(ctx, claims.JTI)
+	revoked, err := h.tokens.AccessTokenRevoked(ctx, verified.JTI)
 	if err != nil {
 		if errors.Is(err, store.ErrAccessTokenNotFound) {
 			return accessTokenClaims{}, errInvalidAccessToken
@@ -210,34 +175,17 @@ func (h *Handler) validateAccessToken(ctx context.Context, raw string) (accessTo
 	if revoked {
 		return accessTokenClaims{}, errInvalidAccessToken
 	}
-	return claims, nil
+	return accessTokenClaims{
+		Sub:      verified.Subject,
+		JTI:      verified.JTI,
+		Scope:    verified.Scope,
+		ClientID: verified.ClientID,
+	}, nil
 }
 
 type publishedVerifyKey struct {
 	alg string
 	pub crypto.PublicKey
-}
-
-func (h *Handler) publishedKey(ctx context.Context, kid string) (publishedVerifyKey, error) {
-	if h.keys == nil {
-		return publishedVerifyKey{}, errUserinfoUnavailable
-	}
-	records, err := h.keys.ListPublishedKeyRecords(ctx)
-	if err != nil {
-		return publishedVerifyKey{}, errUserinfoUnavailable
-	}
-	now := h.now()
-	for _, record := range records {
-		if record.Kid != kid || !publishRecord(record, now, h.overlap) {
-			continue
-		}
-		pub, err := parsePublishedPublicKey(record)
-		if err != nil {
-			return publishedVerifyKey{}, errInvalidAccessToken
-		}
-		return publishedVerifyKey{alg: record.Alg, pub: pub}, nil
-	}
-	return publishedVerifyKey{}, errInvalidAccessToken
 }
 
 func parsePublishedPublicKey(record store.PublishedKeyRecord) (crypto.PublicKey, error) {

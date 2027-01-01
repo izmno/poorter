@@ -2,13 +2,11 @@ package oauth
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
-	"strings"
 
+	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
 )
 
@@ -81,15 +79,28 @@ func (h *Handler) lookupRevocationTarget(r *http.Request, token string) (grantID
 	return h.lookupAccessTokenGrant(r, token)
 }
 
+// lookupAccessTokenGrant verifies the presented access token before trusting
+// its jti. Expiry is skipped so a client can still revoke an expired access
+// token and its grant. A token that fails verification is treated as unknown.
 func (h *Handler) lookupAccessTokenGrant(r *http.Request, token string) (grantID, ownerID string, found bool, err error) {
 	if h.tokens == nil {
 		return "", "", false, nil
 	}
-	jti, ok := accessTokenJTI(token)
-	if !ok {
+	verified, verifyErr := oidc.VerifyAccessToken(r.Context(), oidc.AccessTokenVerification{
+		Issuer:      h.issuer,
+		Audience:    h.audience,
+		Keys:        h.keys,
+		Now:         h.now(),
+		Overlap:     oidc.DefaultOverlap,
+		CheckExpiry: false,
+	}, token)
+	if verifyErr != nil {
+		if errors.Is(verifyErr, oidc.ErrAccessTokenKeysUnavailable) {
+			return "", "", false, verifyErr
+		}
 		return "", "", false, nil
 	}
-	access, getErr := h.tokens.GetAccessToken(r.Context(), jti)
+	access, getErr := h.tokens.GetAccessToken(r.Context(), verified.JTI)
 	if getErr != nil {
 		if errors.Is(getErr, store.ErrAccessTokenNotFound) {
 			return "", "", false, nil
@@ -101,6 +112,9 @@ func (h *Handler) lookupAccessTokenGrant(r *http.Request, token string) (grantID
 		return "", "", false, ownerErr
 	}
 	if owner == "" {
+		return "", "", false, nil
+	}
+	if verified.ClientID != "" && verified.ClientID != owner {
 		return "", "", false, nil
 	}
 	return access.CodeHash, owner, true, nil
@@ -118,24 +132,6 @@ func (h *Handler) grantClientID(r *http.Request, grantID string) (string, error)
 		return "", err
 	}
 	return rec.ClientID, nil
-}
-
-func accessTokenJTI(token string) (string, bool) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return "", false
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", false
-	}
-	var claims struct {
-		JTI string `json:"jti"`
-	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.JTI == "" {
-		return "", false
-	}
-	return claims.JTI, true
 }
 
 func duplicatedRevokeParam(form map[string][]string) bool {

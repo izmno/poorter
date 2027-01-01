@@ -515,6 +515,7 @@ func newTokenEnvAt(t *testing.T, driver string, list []clients.Client, now func(
 		Codes:               st,
 		Tokens:              st,
 		Refresh:             st,
+		Keys:                st,
 		Signer:              keys.NewSigner(st, master),
 		AccessTokenLifetime: lifetime,
 		Now:                 now,

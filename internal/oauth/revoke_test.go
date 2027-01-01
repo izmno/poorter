@@ -2,6 +2,11 @@ package oauth
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -413,6 +418,125 @@ func TestRevokeCrossClientAccessTokenLeavesGrant(t *testing.T) {
 			assertTokenOK(t, env.post(t, refreshForm(refresh, testClientID, "")))
 		})
 	}
+}
+
+func TestRevokeForgedAccessTokensDoNotRevoke(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newTokenEnv(t, tc.driver, nil)
+			issued := exchangeOffline(t, env)
+			access := issued["access_token"].(string)
+			refresh := issued["refresh_token"].(string)
+			header, claims := verifyJWT(t, env, access)
+			jti, _ := claims["jti"].(string)
+
+			for _, forged := range []string{
+				unsignedNoneToken(t, header, claims),
+				tamperedSignatureToken(t, access),
+				wrongIssuerToken(t, env, header, claims),
+				foreignKeyToken(t, header, claims),
+			} {
+				assertRevokeOK(t, env.revoke(t, revokeForm(forged, testClientID, "access_token")))
+				revoked, err := env.store.AccessTokenRevoked(context.Background(), jti)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if revoked {
+					t.Fatal("forged access token revoked the grant")
+				}
+				if userinfoStatus(t, env, access) != http.StatusOK {
+					t.Fatal("forged revoke disabled userinfo")
+				}
+			}
+
+			assertTokenOK(t, env.post(t, refreshForm(refresh, testClientID, "")))
+		})
+	}
+}
+
+func TestRevokeGenuineAccessTokenStillRevokes(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newTokenEnv(t, tc.driver, nil)
+			issued := exchangeOffline(t, env)
+			access := issued["access_token"].(string)
+			refresh := issued["refresh_token"].(string)
+			assertRevokeOK(t, env.revoke(t, revokeForm(access, testClientID, "")))
+			assertTokenError(t, env.post(t, refreshForm(refresh, testClientID, "")), http.StatusBadRequest, "invalid_grant")
+		})
+	}
+}
+
+func unsignedNoneToken(t *testing.T, header, claims map[string]any) string {
+	t.Helper()
+	forgedHeader := map[string]any{"alg": "none", "typ": "at+jwt", "kid": header["kid"]}
+	return encodeJWTPart(mustJSON(t, forgedHeader)) + "." + encodeJWTPart(mustJSON(t, claims)) + ".AA"
+}
+
+func tamperedSignatureToken(t *testing.T, access string) string {
+	t.Helper()
+	parts := strings.Split(access, ".")
+	if len(parts) != 3 {
+		t.Fatal("token is not a JWT")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(sig) == 0 {
+		t.Fatal("missing signature")
+	}
+	sig[0] ^= 0xff
+	return parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func wrongIssuerToken(t *testing.T, env *tokenEnv, header, claims map[string]any) string {
+	t.Helper()
+	forged := cloneMap(claims)
+	forged["iss"] = "https://evil.example.com"
+	return signWithServerKey(t, env, header, forged)
+}
+
+func foreignKeyToken(t *testing.T, header, claims map[string]any) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signingInput := encodeJWTPart(mustJSON(t, header)) + "." + encodeJWTPart(mustJSON(t, claims))
+	sum := sha256.Sum256([]byte(signingInput))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func signWithServerKey(t *testing.T, env *tokenEnv, header, claims map[string]any) string {
+	t.Helper()
+	signingInput := encodeJWTPart(mustJSON(t, header)) + "." + encodeJWTPart(mustJSON(t, claims))
+	sig, alg, err := env.handler.signer.SignKID(context.Background(), header["kid"].(string), []byte(signingInput))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alg != header["alg"] {
+		t.Fatalf("alg = %s", alg)
+	}
+	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	body, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func cloneMap(in map[string]any) map[string]any {
+	out := make(map[string]any, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
 }
 
 func TestRevokeRateLimitAndMethod(t *testing.T) {
