@@ -24,6 +24,7 @@ type User struct {
 	DisplayName   string
 	Email         string
 	EmailVerified bool
+	EmailTrusted  bool
 	State         string
 	CreatedBy     string
 	CreatedAt     time.Time
@@ -42,7 +43,7 @@ var ErrSignUpDenied = errors.New("sign-up denied")
 // ErrIdentityLinked is returned when an identity key already belongs to a user.
 var ErrIdentityLinked = errors.New("identity already linked")
 
-const userColumns = `id, display_name, email, email_verified, state, created_by, created_at, updated_at`
+const userColumns = `id, display_name, email, email_verified, email_trusted, state, created_by, created_at, updated_at`
 
 // CreateOperatorUser inserts an active user created by the operator.
 func (s *SQLStore) CreateOperatorUser(ctx context.Context, email string, now time.Time) (User, error) {
@@ -63,6 +64,7 @@ func (s *SQLStore) CreateOperatorUser(ctx context.Context, email string, now tim
 		DisplayName:   email,
 		Email:         email,
 		EmailVerified: false,
+		EmailTrusted:  true,
 		State:         UserActive,
 		CreatedBy:     CreatedByOperator,
 		CreatedAt:     now,
@@ -209,10 +211,14 @@ func (s *SQLStore) insertUser(ctx context.Context, db queryExecer, user User) er
 	if user.EmailVerified {
 		verified = 1
 	}
+	trusted := 0
+	if user.EmailTrusted {
+		trusted = 1
+	}
 	_, err := db.ExecContext(ctx, `INSERT INTO poorter_users (
-		id, display_name, email, email_verified, state, created_by, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		user.ID, user.DisplayName, user.Email, verified, user.State, user.CreatedBy,
+		id, display_name, email, email_verified, email_trusted, state, created_by, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user.ID, user.DisplayName, user.Email, verified, trusted, user.State, user.CreatedBy,
 		formatAuthorizationCodeTime(user.CreatedAt), formatAuthorizationCodeTime(user.UpdatedAt))
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot store user: %w", err), s.dsn)
@@ -240,12 +246,14 @@ func scanUser(row userScanner) (User, error) {
 	var (
 		user             User
 		verified         int
+		trusted          int
 		created, updated string
 	)
-	if err := row.Scan(&user.ID, &user.DisplayName, &user.Email, &verified, &user.State, &user.CreatedBy, &created, &updated); err != nil {
+	if err := row.Scan(&user.ID, &user.DisplayName, &user.Email, &verified, &trusted, &user.State, &user.CreatedBy, &created, &updated); err != nil {
 		return User{}, err
 	}
 	user.EmailVerified = verified != 0
+	user.EmailTrusted = trusted != 0
 	var err error
 	user.CreatedAt, err = parseStoredTime(created)
 	if err != nil {

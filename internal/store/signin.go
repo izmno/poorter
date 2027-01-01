@@ -170,6 +170,7 @@ func (s *SQLStore) resolveSignInTx(ctx context.Context, tx *sql.Tx, req SignInRe
 		DisplayName:   req.DisplayName,
 		Email:         req.Email,
 		EmailVerified: req.EmailVerified,
+		EmailTrusted:  req.TrustEmail && req.EmailVerified,
 		State:         UserActive,
 		CreatedBy:     CreatedBySignIn,
 		CreatedAt:     req.Now,
@@ -239,7 +240,9 @@ func (s *SQLStore) linkableUserByEmail(ctx context.Context, tx *sql.Tx, email st
 		if err != nil {
 			return User{}, false, sanitizeError(err, s.dsn)
 		}
-		matches = append(matches, user)
+		if user.EmailTrusted {
+			matches = append(matches, user)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return User{}, false, sanitizeError(err, s.dsn)

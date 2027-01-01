@@ -17,7 +17,7 @@ connectors:
       - email
 ```
 
-Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. `sub` is the recommended subject claim. When `subject_claim` is `email`, the upstream ID token must contain `email_verified=true`. Optional `trust_email` defaults to false. When it is true and the upstream asserts a verified email, an unknown identity may be linked to the single active user with that email. The client secret is read from the named environment variable and is never written in the config file.
+Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. `sub` is the recommended subject claim. When `subject_claim` is `email`, the upstream ID token must contain `email_verified=true`. Optional `trust_email` defaults to false. When it is true and the upstream asserts a verified email, an unknown identity may be linked to the single active user with that email only if that stored email was set by the operator or previously recorded from a `trust_email` connector. An email stored from an untrusted connector is not used for linking. The client secret is read from the named environment variable and is never written in the config file.
 
 ## Sign-up
 

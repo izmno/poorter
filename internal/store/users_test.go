@@ -100,6 +100,25 @@ func TestUSR12UsersBehaveTheSameOnBothDatabases(t *testing.T) {
 	TestUSR03IdentityBelongsToOneUser(t)
 }
 
+func TestEmailLookupIsExactOnBothDatabases(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			now := time.Now().UTC()
+			if _, err := st.CreateOperatorUser(context.Background(), "victim@example.com", now); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.FindUsersByEmail(context.Background(), "vïctim@example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("accent-folded email matched: %+v", got)
+			}
+		})
+	}
+}
+
 func TestInviteSameEmailKeepsOneInvite(t *testing.T) {
 	st := migratedUserStore(t, DriverSQLite, filepath.Join(t.TempDir(), "invite.db"))
 	now := time.Now().UTC()

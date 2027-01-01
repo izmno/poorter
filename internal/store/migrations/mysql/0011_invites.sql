@@ -1,5 +1,5 @@
 CREATE TABLE IF NOT EXISTS poorter_invites (
-	email VARCHAR(320) NOT NULL,
+	email VARCHAR(320) COLLATE utf8mb4_bin NOT NULL,
 	created_at DATETIME(6) NOT NULL,
 	consumed_at DATETIME(6) NULL,
 	PRIMARY KEY (email)

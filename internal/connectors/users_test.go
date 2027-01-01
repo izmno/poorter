@@ -182,6 +182,28 @@ func TestUSR09NoLinkingByUnverifiedOrUntrustedEmail(t *testing.T) {
 	if ident.UserID == user3.ID {
 		t.Fatal("unverified email was linked")
 	}
+
+	env4 := startEnvPolicy(t, store.DriverSQLite, "open", false)
+	env4.up.setIdentity("u-attacker", "victim@example.com", true)
+	if rec := completeSignIn(t, env4, "xyz"); rec.Code != http.StatusFound {
+		t.Fatalf("attacker sign-up status = %d", rec.Code)
+	}
+	attacker, err := env4.store.LookupIdentity(context.Background(), "corp", env4.up.issuer, "u-attacker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env4.conn.trustEmail["corp"] = true
+	env4.up.setIdentity("u-victim", "victim@example.com", true)
+	if rec := completeSignIn(t, env4, "xyz"); rec.Code != http.StatusFound {
+		t.Fatalf("victim sign-in status = %d", rec.Code)
+	}
+	victim, err := env4.store.LookupIdentity(context.Background(), "corp", env4.up.issuer, "u-victim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if victim.UserID == attacker.UserID {
+		t.Fatal("trusted sign-in was linked to an account whose email was not trusted")
+	}
 }
 
 func TestUSR11DisabledUserGetsNoCode(t *testing.T) {
