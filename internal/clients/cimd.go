@@ -146,6 +146,7 @@ func (r *Resolver) resolveCIMD(ctx context.Context, clientID string) (Client, er
 		if len(client.RedirectURIs) == 0 {
 			return Client{}, resolveErrorf(true, "invalid_client")
 		}
+		client.PostLogoutRedirectURIs = intersectExact(client.PostLogoutRedirectURIs, entry.RedirectURIs)
 	}
 
 	lifetime := lifetimeFromHeader(result.Header)
@@ -156,6 +157,19 @@ func (r *Resolver) resolveCIMD(ctx context.Context, clientID string) (Client, er
 		expiresAt: now.Add(lifetime),
 	})
 	return cloneClient(client), nil
+}
+
+func intersectExact(document, allowed []string) []string {
+	var out []string
+	for _, docURI := range document {
+		for _, allowURI := range allowed {
+			if docURI == allowURI {
+				out = append(out, docURI)
+				break
+			}
+		}
+	}
+	return out
 }
 
 func intersectRedirects(document, allowed []string) []string {

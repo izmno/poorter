@@ -115,6 +115,61 @@ func TestSES04ValidSessionSkipsUpstream(t *testing.T) {
 	}
 }
 
+func TestOUT01LogoutMakesAuthorizeStartUpstream(t *testing.T) {
+	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			env := startEnv(t, driver)
+			cookie := sessionCookieFrom(t, completeSignIn(t, env, "xyz"))
+			confirm := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/logout", nil)
+			req.AddCookie(cookie)
+			env.handler.ServeHTTP(confirm, req)
+			if confirm.Code != http.StatusOK {
+				t.Fatalf("confirm status = %d body %s", confirm.Code, confirm.Body.String())
+			}
+			csrf := logoutCSRFFrom(t, confirm)
+			form := url.Values{"csrf": {csrfTokenFromConfirm(t, confirm.Body.String())}}
+			post := httptest.NewRequest(http.MethodPost, "/logout", strings.NewReader(form.Encode()))
+			post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			post.Header.Set("Origin", testIssuer)
+			post.AddCookie(cookie)
+			post.AddCookie(csrf)
+			done := httptest.NewRecorder()
+			env.handler.ServeHTTP(done, post)
+			if done.Code != http.StatusOK {
+				t.Fatalf("logout status = %d body %s", done.Code, done.Body.String())
+			}
+			assertUpstreamRedirect(t, env, authorizeWithCookie(env, "again", cookie))
+		})
+	}
+}
+
+func logoutCSRFFrom(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name == "__Host-poorter_logout" {
+			return cookie
+		}
+	}
+	t.Fatal("missing logout CSRF cookie")
+	return nil
+}
+
+func csrfTokenFromConfirm(t *testing.T, body string) string {
+	t.Helper()
+	const marker = `name="csrf" value="`
+	i := strings.Index(body, marker)
+	if i < 0 {
+		t.Fatalf("missing csrf field in %s", body)
+	}
+	rest := body[i+len(marker):]
+	j := strings.Index(rest, `"`)
+	if j < 0 {
+		t.Fatal("unterminated csrf field")
+	}
+	return rest[:j]
+}
+
 func TestSES05MissingOrUnknownSessionStartsUpstream(t *testing.T) {
 	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
 		t.Run(driver, func(t *testing.T) {

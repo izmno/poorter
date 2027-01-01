@@ -5,6 +5,23 @@ import (
 	"testing"
 )
 
+func TestPostLogoutRedirectURIExactMatch(t *testing.T) {
+	c := Client{
+		ID:                     "web-app",
+		RedirectURIs:           []string{"https://app.example.com/callback"},
+		PostLogoutRedirectURIs: []string{"https://app.example.com/signed-out"},
+	}
+	if !c.AllowsPostLogoutRedirectURI("https://app.example.com/signed-out") {
+		t.Fatal("registered post-logout URI was refused")
+	}
+	if c.AllowsPostLogoutRedirectURI("https://app.example.com/signed-out/") {
+		t.Fatal("trailing slash matched a registered post-logout URI")
+	}
+	if c.AllowsPostLogoutRedirectURI("https://evil.example.com/") {
+		t.Fatal("unregistered post-logout URI was accepted")
+	}
+}
+
 func TestLookupByClientIDExact(t *testing.T) {
 	reg, err := NewRegistry([]Client{{
 		ID:           "web-app",

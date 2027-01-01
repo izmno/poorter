@@ -16,16 +16,17 @@ import (
 // Secret holds the confidential-client secret in memory only and must never
 // be written to logs or error messages.
 type Client struct {
-	ID            string
-	RedirectURIs  []string
-	Confidential  bool
-	SecretEnv     string
-	Secret        string
-	PreApproved   bool
-	Name          string
-	GrantTypes    []string
-	ResponseTypes []string
-	CIMD          bool
+	ID                     string
+	RedirectURIs           []string
+	Confidential           bool
+	SecretEnv              string
+	Secret                 string
+	PreApproved            bool
+	Name                   string
+	GrantTypes             []string
+	ResponseTypes          []string
+	PostLogoutRedirectURIs []string
+	CIMD                   bool
 }
 
 // Registry is the set of static clients fixed at startup.
@@ -98,6 +99,11 @@ func ValidateStatic(list []Client) error {
 			return clientErrorf("client %q has no redirect URI", c.ID)
 		}
 		for _, uri := range c.RedirectURIs {
+			if err := ValidateRedirectURI(uri); err != nil {
+				return invalidRedirectError(c.ID, uri, err)
+			}
+		}
+		for _, uri := range c.PostLogoutRedirectURIs {
 			if err := ValidateRedirectURI(uri); err != nil {
 				return invalidRedirectError(c.ID, uri, err)
 			}
@@ -315,6 +321,20 @@ func (c Client) AllowsRedirectURI(requested string) bool {
 	return false
 }
 
+// AllowsPostLogoutRedirectURI reports whether requested exactly matches one
+// of the client's registered post-logout redirect URIs.
+func (c Client) AllowsPostLogoutRedirectURI(requested string) bool {
+	if requested == "" || ValidateRedirectURI(requested) != nil {
+		return false
+	}
+	for _, registered := range c.PostLogoutRedirectURIs {
+		if registered == requested && ValidateRedirectURI(registered) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckSecret compares a presented secret with the configured secret in
 // constant time. Public clients never authenticate with a secret.
 func (c Client) CheckSecret(presented string) bool {
@@ -339,6 +359,7 @@ func cloneClient(c Client) Client {
 	out.RedirectURIs = append([]string(nil), c.RedirectURIs...)
 	out.GrantTypes = append([]string(nil), c.GrantTypes...)
 	out.ResponseTypes = append([]string(nil), c.ResponseTypes...)
+	out.PostLogoutRedirectURIs = append([]string(nil), c.PostLogoutRedirectURIs...)
 	return out
 }
 

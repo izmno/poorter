@@ -56,6 +56,7 @@ type accessTokenClaims struct {
 	JTI      string          `json:"jti"`
 	Scope    string          `json:"scope"`
 	ClientID string          `json:"client_id"`
+	Azp      string          `json:"azp"`
 }
 
 func (h *Handler) serveUserinfo(w http.ResponseWriter, r *http.Request) {

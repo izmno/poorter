@@ -195,6 +195,9 @@ func TestRegisteredEndpointsPublishMetadata(t *testing.T) {
 	if err := h.Register(Endpoint{Kind: Userinfo, Path: "/userinfo", Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.Register(Endpoint{Kind: EndSession, Path: "/logout", Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}); err != nil {
+		t.Fatal(err)
+	}
 	discovery := fetchJSON(t, h, discoveryPath)
 	metadata := fetchJSON(t, h, metadataPath)
 	if !reflect.DeepEqual(discovery, metadata) {
@@ -211,6 +214,9 @@ func TestRegisteredEndpointsPublishMetadata(t *testing.T) {
 	}
 	if discovery["userinfo_endpoint"] != testIssuer+"/userinfo" {
 		t.Fatalf("userinfo_endpoint = %v", discovery["userinfo_endpoint"])
+	}
+	if discovery["end_session_endpoint"] != testIssuer+"/logout" {
+		t.Fatalf("end_session_endpoint = %v", discovery["end_session_endpoint"])
 	}
 	assertStringList(t, discovery["grant_types_supported"], []string{"authorization_code", "refresh_token"})
 	assertStringList(t, discovery["token_endpoint_auth_methods_supported"], []string{"none", "client_secret_basic"})
@@ -253,7 +259,7 @@ func TestMetadataIssuerEqualsConfiguredIssuer(t *testing.T) {
 	if body["jwks_uri"] != testIssuer+"/jwks" {
 		t.Fatalf("jwks_uri = %v", body["jwks_uri"])
 	}
-	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint"} {
+	for _, missing := range []string{"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint", "end_session_endpoint"} {
 		if _, ok := body[missing]; ok {
 			t.Fatalf("metadata listed %s", missing)
 		}
