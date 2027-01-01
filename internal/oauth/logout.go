@@ -277,6 +277,10 @@ func (h *Handler) writeLogoutConfirm(w http.ResponseWriter, r *http.Request, req
 		action = prefix + logoutPath
 	}
 	setLogoutHeaders(w, true)
+	if target, ok := h.logoutRedirectTarget(r, req); ok {
+		w.Header().Set("Content-Security-Policy", logoutConfirmCSP(target))
+	}
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_ = logoutConfirmTemplate.Execute(w, logoutConfirmData{
@@ -284,6 +288,25 @@ func (h *Handler) writeLogoutConfirm(w http.ResponseWriter, r *http.Request, req
 		CSRF:   token,
 		Fields: fields,
 	})
+}
+
+func logoutConfirmCSP(target string) string {
+	origin := redirectOrigin(target)
+	if origin == "" {
+		return logoutFormCSP
+	}
+	return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " + origin
+}
+
+func redirectOrigin(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	if clients.ValidateRedirectURI(target) != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func (h *Handler) logoutCSRFValid(r *http.Request, presented string) bool {
@@ -306,6 +329,9 @@ func logoutOriginOK(r *http.Request, issuer string) bool {
 		return false
 	}
 	got := strings.TrimSpace(r.Header.Get("Origin"))
+	if strings.EqualFold(got, "null") {
+		return true
+	}
 	if got == "" {
 		got = strings.TrimSpace(r.Header.Get("Referer"))
 	}
@@ -346,11 +372,11 @@ func writeLogoutRedirect(w http.ResponseWriter, redirectURI string, params url.V
 }
 
 func logoutRedirectCSP(target string) string {
-	u, err := url.Parse(target)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	origin := redirectOrigin(target)
+	if origin == "" {
 		return errorPageCSP
 	}
-	return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action " + u.Scheme + "://" + u.Host
+	return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " + origin
 }
 
 func writeSignedOutPage(w http.ResponseWriter) {

@@ -226,6 +226,13 @@ func TestLogoutConfirmedPOSTRedirectsWith303(t *testing.T) {
 			if rec.Header().Get("Location") != "" {
 				t.Fatalf("GET confirmation redirected to %q", rec.Header().Get("Location"))
 			}
+			if got := rec.Header().Get("Referrer-Policy"); got != "same-origin" {
+				t.Fatalf("Referrer-Policy = %q", got)
+			}
+			csp := rec.Header().Get("Content-Security-Policy")
+			if !strings.Contains(csp, "form-action 'self' https://app.example.com") {
+				t.Fatalf("confirmation CSP = %q", csp)
+			}
 			assertSessionLive(t, env, cookie)
 
 			confirm := env.confirmLogout(t, rec, url.Values{
@@ -242,6 +249,64 @@ func TestLogoutConfirmedPOSTRedirectsWith303(t *testing.T) {
 			assertSessionRevoked(t, env, cookie)
 			assertSessionCookieCleared(t, confirm)
 		})
+	}
+}
+
+func TestLogoutConfirmPOSTAcceptsNullOriginWithCSRF(t *testing.T) {
+	for _, tc := range oauthDSNs(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			env := newLogoutEnv(t, tc.driver)
+			cookie := env.insertSession(t)
+			rec := env.logoutGET(t, url.Values{
+				"client_id":                {testClientID},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie)
+			if rec.Header().Get("Referrer-Policy") != "same-origin" {
+				t.Fatalf("Referrer-Policy = %q", rec.Header().Get("Referrer-Policy"))
+			}
+
+			csrf := csrfCookieFrom(t, rec)
+			token := csrfTokenFromPage(t, rec.Body.String())
+			denied := env.logoutPOST(t, url.Values{
+				"client_id":                {testClientID},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie, csrf, "null")
+			if denied.Header().Get("Location") != "" {
+				t.Fatal("null Origin without CSRF token redirected")
+			}
+			assertSessionLive(t, env, cookie)
+
+			confirm := env.logoutPOST(t, url.Values{
+				"csrf":                     {token},
+				"client_id":                {testClientID},
+				"post_logout_redirect_uri": {testPostLogout},
+				"state":                    {"xyz"},
+			}, cookie, csrf, "null")
+			if confirm.Code != http.StatusSeeOther {
+				t.Fatalf("status = %d body %s", confirm.Code, confirm.Body.String())
+			}
+			if got := confirm.Header().Get("Location"); got != testPostLogout+"?state=xyz" {
+				t.Fatalf("Location = %q", got)
+			}
+			assertSessionRevoked(t, env, cookie)
+		})
+	}
+}
+
+func TestLogoutConfirmCSPOmitsUnvalidatedRedirectOrigin(t *testing.T) {
+	env := newLogoutEnv(t, store.DriverSQLite)
+	cookie := env.insertSession(t)
+	rec := env.logoutGET(t, url.Values{
+		"post_logout_redirect_uri": {"https://evil.example.com/"},
+	}, cookie)
+	csp := rec.Header().Get("Content-Security-Policy")
+	if strings.Contains(csp, "evil.example.com") {
+		t.Fatalf("unvalidated origin appeared in CSP %q", csp)
+	}
+	if !strings.Contains(csp, "form-action 'self'") {
+		t.Fatalf("confirmation CSP = %q", csp)
 	}
 }
 
