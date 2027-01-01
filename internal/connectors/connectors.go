@@ -12,7 +12,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"html/template"
 	"io"
 	"log"
 	"net/http"
@@ -25,6 +24,7 @@ import (
 	"github.com/izmno/poorter/internal/fetch"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
+	"github.com/izmno/poorter/internal/web"
 )
 
 const (
@@ -39,21 +39,7 @@ const (
 
 	defaultSessionIdleLifetime     = 12 * time.Hour
 	defaultSessionAbsoluteLifetime = 7 * 24 * time.Hour
-
-	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
-
-var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Sign-in error</title>
-</head>
-<body>
-<p>The sign-in request cannot be completed.</p>
-</body>
-</html>
-`))
 
 // Identity is a verified upstream identity. Email, EmailVerified and
 // DisplayName are copied from the verified token for sign-up and linking.
@@ -590,18 +576,11 @@ func decodeResources(stored string) []string {
 
 func writeErrorPage(w http.ResponseWriter, status int) {
 	setCallbackHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	_ = errorPageTemplate.Execute(w, nil)
+	web.WriteSignInError(w, status)
 }
 
 func setCallbackHeaders(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", errorPageCSP)
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	web.SetHeaders(w, web.ErrorHeaders())
 }
 
 func clearCookie(w http.ResponseWriter) {

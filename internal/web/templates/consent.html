@@ -1,0 +1,16 @@
+{{define "consent"}}{{template "layout-start" .}}
+<p>{{.ClientName}} is requesting access.</p>
+<p>Scopes: {{.Scope}}</p>
+<p>Resource: {{.Resource}}</p>
+<form method="post" action="{{.Action}}">
+<input type="hidden" name="consent_request" value="{{.RequestID}}">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<input type="hidden" name="client_id" value="{{.ClientID}}">
+<input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
+<input type="hidden" name="scope" value="{{.Scope}}">
+<input type="hidden" name="resource" value="{{.Resource}}">
+<input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
+<button type="submit" name="decision" value="approve">Approve</button>
+<button type="submit" name="decision" value="deny">Deny</button>
+</form>
+{{template "layout-end" .}}{{end}}
