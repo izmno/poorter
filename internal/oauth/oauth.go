@@ -94,6 +94,34 @@ type SignInResult struct {
 // serve until consent lands.
 type SignInFunc func(ctx context.Context, r *http.Request) (SignInResult, error)
 
+// PendingAuthorization is a validated authorization request waiting for
+// upstream sign-in to finish.
+type PendingAuthorization struct {
+	ClientID          string
+	RedirectURI       string
+	ClientState       string
+	HasState          bool
+	CodeChallenge     string
+	Resources         []string
+	Scope             string
+	Nonce             string
+	Client            clients.Client
+	RedirectRequested bool
+}
+
+// BeginSignInFunc starts upstream sign-in after /authorize validation.
+// It must write the response. A nil function leaves the SignIn hook in
+// charge of completing the request.
+type BeginSignInFunc func(w http.ResponseWriter, r *http.Request, pending PendingAuthorization)
+
+// ConsentAllows reports whether a validated authorization may continue
+// without an interactive consent step. Until a consent screen is
+// implemented, only an operator-listed static client (PreApproved) is
+// allowed. A later consent screen replaces this function.
+func ConsentAllows(client clients.Client) bool {
+	return client.PreApproved
+}
+
 // AllowResourceFunc reports whether a syntactically valid resource URI is
 // allowed. A nil function means syntactic checks only.
 type AllowResourceFunc func(resource string) bool
@@ -107,6 +135,7 @@ type Options struct {
 	Tokens              TokenStore
 	Signer              TokenSigner
 	SignIn              SignInFunc
+	BeginSignIn         BeginSignInFunc
 	AllowResource       AllowResourceFunc
 	AccessTokenLifetime time.Duration
 	TokenRateLimit      int
@@ -124,6 +153,7 @@ type Handler struct {
 	tokens              TokenStore
 	signer              TokenSigner
 	signIn              SignInFunc
+	beginSignIn         BeginSignInFunc
 	allowResource       AllowResourceFunc
 	accessTokenLifetime time.Duration
 	limiter             *ipLimiter
@@ -169,6 +199,7 @@ func New(opts Options) *Handler {
 		tokens:              opts.Tokens,
 		signer:              opts.Signer,
 		signIn:              opts.SignIn,
+		beginSignIn:         opts.BeginSignIn,
 		allowResource:       opts.AllowResource,
 		accessTokenLifetime: lifetime,
 		limiter:             newIPLimiter(rateLimit, time.Minute),
@@ -294,6 +325,26 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	pending := PendingAuthorization{
+		ClientID:          resolved.Client.ID,
+		RedirectURI:       safeRedirect,
+		ClientState:       state,
+		HasState:          hasState,
+		CodeChallenge:     challenge,
+		Resources:         resources,
+		Scope:             scope,
+		Nonce:             nonce,
+		Client:            resolved.Client,
+		RedirectRequested: redirectURI != "",
+	}
+	if h.beginSignIn != nil {
+		if !ConsentAllows(pending.Client) {
+			h.redirectError(w, pending.RedirectURI, "consent_required", "consent is required", pending.ClientState, pending.HasState)
+			return
+		}
+		h.beginSignIn(w, r, pending)
+		return
+	}
 	if h.signIn == nil {
 		writeErrorPage(w)
 		return
@@ -304,16 +355,44 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	authTime := result.AuthTime
+	h.CompleteAuthorization(w, r, pending, result.Subject, result.AuthTime)
+}
+
+// CompleteAuthorization issues a Poorter authorization code for a pending
+// request and redirects to the client. Until a consent screen is
+// implemented, ConsentAllows is the fail-closed gate: only a pre-approved
+// client receives a code.
+func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string, authTime time.Time) {
+	setAuthorizeHeaders(w)
+	if strings.TrimSpace(subject) == "" {
+		writeErrorPage(w)
+		return
+	}
+	client := pending.Client
+	if client.ID == "" {
+		client.ID = pending.ClientID
+	}
+	if !ConsentAllows(client) {
+		h.redirectError(w, pending.RedirectURI, "consent_required", "consent is required", pending.ClientState, pending.HasState)
+		return
+	}
 	if authTime.IsZero() {
 		authTime = h.now()
 	}
-	code, err := h.issueCode(r.Context(), resolved, challenge, resources, scope, nonce, result.Subject, authTime, redirectURI != "")
+	resolved := clients.AuthorizeResult{Client: client, RedirectURI: pending.RedirectURI}
+	code, err := h.issueCode(r.Context(), resolved, pending.CodeChallenge, pending.Resources, pending.Scope, pending.Nonce, subject, authTime, pending.RedirectRequested)
 	if err != nil {
 		writeErrorPage(w)
 		return
 	}
-	h.redirectSuccess(w, safeRedirect, code, state, hasState)
+	h.redirectSuccess(w, pending.RedirectURI, code, pending.ClientState, pending.HasState)
+}
+
+// RedirectAuthorizationError ends a pending authorization with an error
+// redirect to the client's validated redirect URI.
+func (h *Handler) RedirectAuthorizationError(w http.ResponseWriter, pending PendingAuthorization, code, description string) {
+	setAuthorizeHeaders(w)
+	h.redirectError(w, pending.RedirectURI, code, description, pending.ClientState, pending.HasState)
 }
 
 func (h *Handler) issueCode(ctx context.Context, resolved clients.AuthorizeResult, challenge string, resources []string, scope, nonce, subject string, authTime time.Time, redirectRequested bool) (string, error) {

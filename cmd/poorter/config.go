@@ -48,11 +48,15 @@ type Client = clients.Client
 
 type Connector struct {
 	Name            string
+	Type            string
 	Issuer          string
 	ClientID        string
 	ClientSecretEnv string
 	ClientSecret    string
 	Scopes          []string
+	SubjectClaim    string
+	EmailClaim      string
+	NameClaim       string
 }
 
 type Store struct {
@@ -117,10 +121,14 @@ var clientFields = map[string]fieldSpec{
 
 var connectorFields = map[string]fieldSpec{
 	"name":              {kind: kindString},
+	"type":              {kind: kindString},
 	"issuer":            {kind: kindHTTPSURL},
 	"client_id":         {kind: kindString},
 	"client_secret_env": {kind: kindSecret},
 	"scopes":            {kind: kindStringList},
+	"subject_claim":     {kind: kindString},
+	"email_claim":       {kind: kindString},
+	"name_claim":        {kind: kindString},
 }
 
 var storeFields = map[string]fieldSpec{
@@ -224,6 +232,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 	if err := validateClients(path, cfg); err != nil {
 		return nil, err
 	}
+	if err := validateConnectors(path, cfg); err != nil {
+		return nil, err
+	}
 	if err := validateCORS(path, cfg); err != nil {
 		return nil, err
 	}
@@ -264,6 +275,39 @@ func registryClients(reg *clients.Registry, list []Client) []Client {
 		out = append(out, got)
 	}
 	return out
+}
+
+func validateConnectors(file string, cfg *Config) error {
+	seen := map[string]struct{}{}
+	for i, c := range cfg.Connectors {
+		prefix := fmt.Sprintf("connectors[%d]", i)
+		if strings.TrimSpace(c.Name) == "" {
+			return configErrorf(file, "missing required key %q", prefix+".name")
+		}
+		if _, dup := seen[c.Name]; dup {
+			return configErrorf(file, "duplicate connector name %q", c.Name)
+		}
+		seen[c.Name] = struct{}{}
+		if strings.TrimSpace(c.Type) == "" {
+			return configErrorf(file, "missing required key %q", prefix+".type")
+		}
+		if c.Type != "oidc" {
+			return configErrorf(file, "unknown connector type for key %q", prefix+".type")
+		}
+		if strings.TrimSpace(c.Issuer) == "" {
+			return configErrorf(file, "missing required key %q", prefix+".issuer")
+		}
+		if strings.TrimSpace(c.ClientID) == "" {
+			return configErrorf(file, "missing required key %q", prefix+".client_id")
+		}
+		if strings.TrimSpace(c.ClientSecretEnv) == "" {
+			return configErrorf(file, "missing required key %q", prefix+".client_secret_env")
+		}
+		if len(c.Scopes) == 0 {
+			return configErrorf(file, "missing required key %q", prefix+".scopes")
+		}
+	}
+	return nil
 }
 
 func validateClients(file string, cfg *Config) error {
@@ -569,6 +613,9 @@ func buildConfig(values map[string]any) *Config {
 			if v, ok := item["name"].(string); ok {
 				c.Name = v
 			}
+			if v, ok := item["type"].(string); ok {
+				c.Type = v
+			}
 			if v, ok := item["issuer"].(string); ok {
 				c.Issuer = v
 			}
@@ -580,6 +627,15 @@ func buildConfig(values map[string]any) *Config {
 			}
 			if v, ok := item["scopes"].([]string); ok {
 				c.Scopes = v
+			}
+			if v, ok := item["subject_claim"].(string); ok {
+				c.SubjectClaim = v
+			}
+			if v, ok := item["email_claim"].(string); ok {
+				c.EmailClaim = v
+			}
+			if v, ok := item["name_claim"].(string); ok {
+				c.NameClaim = v
 			}
 			cfg.Connectors = append(cfg.Connectors, c)
 		}

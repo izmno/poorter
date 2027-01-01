@@ -61,6 +61,26 @@ func TestFetch01SuccessReturnsBodyAndHeaders(t *testing.T) {
 	}
 }
 
+func TestPostFormUsesSameSSRFSafeClient(t *testing.T) {
+	env := startEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s", r.Method)
+		}
+		if r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+			t.Errorf("Content-Type = %q", r.Header.Get("Content-Type"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	got, err := env.client.PostForm(context.Background(), env.docURL(), "grant_type=authorization_code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Body) != `{"ok":true}` {
+		t.Fatalf("body = %q", got.Body)
+	}
+}
+
 func TestCheckURLRefusesInvalidMetadataURL(t *testing.T) {
 	if err := CheckURL("https://client.example.com/client.json"); err != nil {
 		t.Fatalf("valid metadata URL was refused: %v", err)

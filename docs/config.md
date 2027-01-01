@@ -2,6 +2,25 @@
 
 Poorter reads one YAML config file. Secrets are never written in that file. Each secret is the name of an environment variable.
 
+## Connectors
+
+```yaml
+connectors:
+  - name: corp
+    type: oidc
+    issuer: https://idp.example.com
+    client_id: poorter
+    client_secret_env: POORTER_CONNECTOR_CORP_SECRET
+    scopes:
+      - openid
+      - profile
+      - email
+```
+
+Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. `sub` is the recommended subject claim. When `subject_claim` is `email`, the upstream ID token must contain `email_verified=true`. The stored authorization-code subject is a fixed-length opaque value derived from the connector, issuer, and upstream subject. The client secret is read from the named environment variable and is never written in the config file.
+
+Until a consent screen is implemented, Poorter issues an authorization code only for an operator-listed static client. Any other client, including a CIMD client, is redirected to its validated redirect URI with `error=consent_required`. That decision lives in `oauth.ConsentAllows`, which a later consent screen replaces.
+
 ## Tokens
 
 ```yaml

@@ -8,11 +8,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/izmno/poorter/internal/connectors"
 	"github.com/izmno/poorter/internal/keys"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/oidc"
@@ -134,7 +137,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		return nil, err
 	}
 	defer keys.Zero(masterKey)
-	oauthHandler := oauth.New(oauth.Options{
+	oauthOpts := oauth.Options{
 		Issuer:              cfg.Issuer,
 		Audience:            cfg.Audience,
 		Clients:             cfg.Resolver,
@@ -143,7 +146,38 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Signer:              keys.NewSigner(db, masterKey),
 		AccessTokenLifetime: cfg.AccessTokenLifetime,
 		TokenRateLimit:      cfg.TokenRateLimit,
-	})
+	}
+	var connHandler *connectors.Handler
+	if len(cfg.Connectors) > 0 {
+		list := make([]connectors.Config, 0, len(cfg.Connectors))
+		for _, item := range cfg.Connectors {
+			list = append(list, connectors.Config{
+				Name:         item.Name,
+				Type:         item.Type,
+				Issuer:       item.Issuer,
+				ClientID:     item.ClientID,
+				ClientSecret: item.ClientSecret,
+				Scopes:       item.Scopes,
+				SubjectClaim: item.SubjectClaim,
+				EmailClaim:   item.EmailClaim,
+				NameClaim:    item.NameClaim,
+			})
+		}
+		built, err := connectors.New(connectors.Options{
+			Issuer:     cfg.Issuer,
+			Connectors: list,
+			States:     db,
+		})
+		if err != nil {
+			return nil, err
+		}
+		connHandler = built
+		oauthOpts.BeginSignIn = built.BeginSignIn
+	}
+	oauthHandler := oauth.New(oauthOpts)
+	if connHandler != nil {
+		connHandler.SetCompleter(oauthHandler)
+	}
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:          oidc.Authorization,
 		Path:          "/authorize",
@@ -161,7 +195,32 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 	}); err != nil {
 		return nil, err
 	}
-	return oidcHandler, nil
+	if connHandler == nil {
+		return oidcHandler, nil
+	}
+	return mountCallbacks(cfg.Issuer, oidcHandler, connHandler), nil
+}
+
+func mountCallbacks(issuer string, protocol, callbacks http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/callback/", callbacks)
+	if prefix := issuerMountPath(issuer); prefix != "" {
+		mux.Handle(prefix+"/callback/", callbacks)
+	}
+	mux.Handle("/", protocol)
+	return mux
+}
+
+func issuerMountPath(issuer string) string {
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+	if path == "" || path == "/" {
+		return ""
+	}
+	return path
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {

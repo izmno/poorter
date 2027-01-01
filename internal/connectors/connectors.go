@@ -1,0 +1,487 @@
+// Package connectors starts and finishes upstream sign-in. The generic
+// oidc connector is the only type in this change. Outbound calls to an
+// upstream provider go through the SSRF-safe fetcher.
+package connectors
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"html/template"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/fetch"
+	"github.com/izmno/poorter/internal/oauth"
+	"github.com/izmno/poorter/internal/store"
+)
+
+const (
+	callbackPrefix = "/callback/"
+	cookieName     = "__Host-poorter-upstream"
+	stateLifetime  = 10 * time.Minute
+	stateBytes     = 32
+	nonceBytes     = 32
+	verifierBytes  = 32
+
+	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+
+var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign-in error</title>
+</head>
+<body>
+<p>The sign-in request cannot be completed.</p>
+</body>
+</html>
+`))
+
+// Identity is a verified upstream identity.
+type Identity struct {
+	Issuer   string
+	Subject  string
+	AuthTime time.Time
+	Claims   map[string]any
+}
+
+// Connector starts upstream sign-in and finishes it with a verified identity.
+type Connector interface {
+	Name() string
+	Issuer() string
+	CallbackIssRequired(ctx context.Context) (bool, error)
+	Start(ctx context.Context, pending oauth.PendingAuthorization) (StartResult, error)
+	Finish(ctx context.Context, rec store.UpstreamState, code string) (Identity, error)
+}
+
+// BoundSubject returns the authorization-code subject for an upstream
+// identity. The value is a fixed-length opaque hash of the connector,
+// issuer, and upstream subject so the same claim from two providers
+// cannot collide and the stored subject stays within the column limit.
+func BoundSubject(connector, issuer, subject string) string {
+	sum := sha256.Sum256(lengthPrefixed(connector, issuer, subject))
+	return "u1." + base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func lengthPrefixed(parts ...string) []byte {
+	var buf []byte
+	for _, part := range parts {
+		var n [4]byte
+		binary.BigEndian.PutUint32(n[:], uint32(len(part)))
+		buf = append(buf, n[:]...)
+		buf = append(buf, part...)
+	}
+	return buf
+}
+
+// StartResult is the upstream redirect produced when sign-in starts.
+type StartResult struct {
+	RedirectURL  string
+	State        string
+	Nonce        string
+	PKCEVerifier string
+	CookieNonce  string
+}
+
+// Fetcher is the outbound HTTP client used for discovery, JWKS, and tokens.
+type Fetcher interface {
+	Fetch(ctx context.Context, rawURL string) (fetch.Result, error)
+	PostForm(ctx context.Context, rawURL, formBody string) (fetch.Result, error)
+}
+
+// StateStore persists pending upstream sign-in records.
+type StateStore interface {
+	InsertUpstreamState(ctx context.Context, rec store.UpstreamState) error
+	LookupUpstreamState(ctx context.Context, stateHash string) (store.UpstreamState, error)
+	ConsumeUpstreamState(ctx context.Context, stateHash string, now time.Time) (store.UpstreamState, error)
+}
+
+// Completer finishes or fails a pending Poorter authorization.
+type Completer interface {
+	CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending oauth.PendingAuthorization, subject string, authTime time.Time)
+	RedirectAuthorizationError(w http.ResponseWriter, pending oauth.PendingAuthorization, code, description string)
+}
+
+// Config is one configured oidc connector. ClientSecret is held only in
+// memory and must never be written to logs or error messages.
+type Config struct {
+	Name         string
+	Type         string
+	Issuer       string
+	ClientID     string
+	ClientSecret string
+	Scopes       []string
+	SubjectClaim string
+	EmailClaim   string
+	NameClaim    string
+}
+
+// Options configures the callback handler and oidc connectors.
+type Options struct {
+	Issuer     string
+	Connectors []Config
+	States     StateStore
+	Fetch      Fetcher
+	Now        func() time.Time
+	Log        *log.Logger
+}
+
+// Handler serves /callback/{connector} and starts sign-in for /authorize.
+type Handler struct {
+	issuer     string
+	connectors map[string]Connector
+	order      []string
+	states     StateStore
+	completer  Completer
+	now        func() time.Time
+	log        *log.Logger
+}
+
+// New builds oidc connectors from config.
+func New(opts Options) (*Handler, error) {
+	now := opts.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	fetcher := opts.Fetch
+	if fetcher == nil {
+		fetcher = fetch.New()
+	}
+	logger := opts.Log
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	h := &Handler{
+		issuer:     strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
+		connectors: map[string]Connector{},
+		states:     opts.States,
+		now:        now,
+		log:        logger,
+	}
+	for _, cfg := range opts.Connectors {
+		if cfg.Type != "" && cfg.Type != "oidc" {
+			return nil, errUnknownType
+		}
+		conn, err := newOIDCConnector(cfg, h.issuer, fetcher, now)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := h.connectors[conn.Name()]; dup {
+			return nil, errDuplicateName
+		}
+		h.connectors[conn.Name()] = conn
+		h.order = append(h.order, conn.Name())
+	}
+	return h, nil
+}
+
+// SetCompleter attaches the authorization handler that issues codes.
+func (h *Handler) SetCompleter(c Completer) {
+	h.completer = c
+}
+
+// BeginSignIn starts upstream sign-in for a validated authorization request.
+func (h *Handler) BeginSignIn(w http.ResponseWriter, r *http.Request, pending oauth.PendingAuthorization) {
+	if h == nil || len(h.order) == 0 {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	if !oauth.ConsentAllows(pending.Client) {
+		if h.completer != nil {
+			h.completer.RedirectAuthorizationError(w, pending, "consent_required", "consent is required")
+			return
+		}
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	conn := h.connectors[h.order[0]]
+	started, err := conn.Start(r.Context(), pending)
+	if err != nil {
+		h.log.Printf("upstream sign-in start failed")
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	now := h.now()
+	rec := store.UpstreamState{
+		StateHash:         hashValue(started.State),
+		Connector:         conn.Name(),
+		CookieHash:        hashValue(started.CookieNonce),
+		PKCEVerifier:      started.PKCEVerifier,
+		Nonce:             started.Nonce,
+		ClientID:          pending.ClientID,
+		RedirectURI:       pending.RedirectURI,
+		ClientState:       pending.ClientState,
+		HasClientState:    pending.HasState,
+		CodeChallenge:     pending.CodeChallenge,
+		Resource:          encodeResources(pending.Resources),
+		Scope:             pending.Scope,
+		ClientNonce:       pending.Nonce,
+		PreApproved:       pending.Client.PreApproved,
+		RedirectRequested: pending.RedirectRequested,
+		CreatedAt:         now,
+		ExpiresAt:         now.Add(stateLifetime),
+	}
+	if h.states == nil || h.states.InsertUpstreamState(r.Context(), rec) != nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    started.CookieNonce,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(stateLifetime.Seconds()),
+	})
+	setCallbackHeaders(w)
+	w.Header().Set("Location", started.RedirectURL)
+	w.WriteHeader(http.StatusFound)
+}
+
+// ServeHTTP handles GET /callback/{connector}.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	name, ok := callbackName(h.issuer, r.URL.Path)
+	if !ok {
+		writeErrorPage(w, http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodGet {
+		setCallbackHeaders(w)
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	conn, found := h.connectors[name]
+	if !found {
+		writeErrorPage(w, http.StatusNotFound)
+		return
+	}
+	h.serveCallback(w, r, conn)
+}
+
+func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Connector) {
+	query := r.URL.Query()
+	state := query.Get("state")
+	if state == "" {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	rec, err := h.states.LookupUpstreamState(r.Context(), hashValue(state))
+	if err != nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	if rec.Connector != conn.Name() {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	now := h.now()
+	if now.After(rec.ExpiresAt) || now.Sub(rec.CreatedAt) > stateLifetime {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	if !rec.ConsumedAt.IsZero() {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	cookie, cookieErr := r.Cookie(cookieName)
+	if cookieErr != nil || cookie.Value == "" || !hashEqual(rec.CookieHash, hashValue(cookie.Value)) {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+
+	if err := h.checkCallbackIss(r.Context(), conn, query.Get("iss"), query.Has("iss")); err != nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+
+	consumed, err := h.states.ConsumeUpstreamState(r.Context(), rec.StateHash, now)
+	if err != nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+
+	pending := pendingFromState(consumed)
+	if upstreamErr := query.Get("error"); upstreamErr != "" {
+		h.finishClientError(w, pending, upstreamErr)
+		return
+	}
+	code := query.Get("code")
+	if code == "" {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	identity, err := conn.Finish(r.Context(), consumed, code)
+	if err != nil {
+		h.log.Printf("upstream sign-in failed")
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	if h.completer == nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	clearCookie(w)
+	authTime := identity.AuthTime
+	if authTime.IsZero() {
+		authTime = h.now()
+	}
+	h.completer.CompleteAuthorization(w, r, pending, BoundSubject(conn.Name(), identity.Issuer, identity.Subject), authTime)
+}
+
+func (h *Handler) checkCallbackIss(ctx context.Context, conn Connector, iss string, hasIss bool) error {
+	if hasIss && iss != conn.Issuer() {
+		return errCallbackIss
+	}
+	required, err := conn.CallbackIssRequired(ctx)
+	if err != nil {
+		return err
+	}
+	if required && (!hasIss || iss == "") {
+		return errCallbackIss
+	}
+	return nil
+}
+
+func (h *Handler) finishClientError(w http.ResponseWriter, pending oauth.PendingAuthorization, upstreamErr string) {
+	code := "server_error"
+	if upstreamErr == "access_denied" {
+		code = "access_denied"
+	}
+	if h.completer == nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	clearCookie(w)
+	h.completer.RedirectAuthorizationError(w, pending, code, "upstream sign-in failed")
+}
+
+func pendingFromState(rec store.UpstreamState) oauth.PendingAuthorization {
+	return oauth.PendingAuthorization{
+		ClientID:          rec.ClientID,
+		RedirectURI:       rec.RedirectURI,
+		ClientState:       rec.ClientState,
+		HasState:          rec.HasClientState,
+		CodeChallenge:     rec.CodeChallenge,
+		Resources:         decodeResources(rec.Resource),
+		Scope:             rec.Scope,
+		Nonce:             rec.ClientNonce,
+		Client:            clients.Client{ID: rec.ClientID, PreApproved: rec.PreApproved},
+		RedirectRequested: rec.RedirectRequested,
+	}
+}
+
+func callbackName(issuer, path string) (string, bool) {
+	if strings.HasPrefix(path, callbackPrefix) {
+		name := strings.TrimPrefix(path, callbackPrefix)
+		if name == "" || strings.Contains(name, "/") {
+			return "", false
+		}
+		return name, true
+	}
+	prefix := issuerPath(issuer)
+	if prefix != "" && strings.HasPrefix(path, prefix+callbackPrefix) {
+		name := strings.TrimPrefix(path, prefix+callbackPrefix)
+		if name == "" || strings.Contains(name, "/") {
+			return "", false
+		}
+		return name, true
+	}
+	return "", false
+}
+
+func issuerPath(issuer string) string {
+	u, err := url.Parse(issuer)
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimSuffix(u.EscapedPath(), "/")
+	if path == "" || path == "/" {
+		return ""
+	}
+	return path
+}
+
+func hashValue(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashEqual(stored, got string) bool {
+	if len(stored) != len(got) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(stored), []byte(got)) == 1
+}
+
+func encodeResources(resources []string) string {
+	if len(resources) == 0 {
+		return "[]"
+	}
+	body, err := json.Marshal(resources)
+	if err != nil {
+		return "[]"
+	}
+	return string(body)
+}
+
+func decodeResources(stored string) []string {
+	if strings.TrimSpace(stored) == "" {
+		return nil
+	}
+	var resources []string
+	if err := json.Unmarshal([]byte(stored), &resources); err != nil {
+		return nil
+	}
+	return resources
+}
+
+func writeErrorPage(w http.ResponseWriter, status int) {
+	setCallbackHeaders(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_ = errorPageTemplate.Execute(w, nil)
+}
+
+func setCallbackHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", errorPageCSP)
+	w.Header().Set("Referrer-Policy", "no-referrer")
+}
+
+func clearCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+}
+
+type constError string
+
+func (e constError) Error() string { return string(e) }
+
+const (
+	errUnknownType   constError = "unknown connector type"
+	errDuplicateName constError = "duplicate connector name"
+	errCallbackIss   constError = "callback issuer mismatch"
+)
