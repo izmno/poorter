@@ -151,12 +151,13 @@ var errInvalidAccessToken = errors.New("invalid access token")
 
 func (h *Handler) validateAccessToken(ctx context.Context, raw string) (accessTokenClaims, error) {
 	verified, err := VerifyAccessToken(ctx, AccessTokenVerification{
-		Issuer:      h.issuer,
-		Audience:    h.audience,
-		Keys:        h.keys,
-		Now:         h.now(),
-		Overlap:     h.overlap,
-		CheckExpiry: true,
+		Issuer:           h.issuer,
+		Audience:         h.audience,
+		AllowedAudiences: h.allowedAudiences,
+		Keys:             h.keys,
+		Now:              h.now(),
+		Overlap:          h.overlap,
+		CheckExpiry:      true,
 	}, raw)
 	if err != nil {
 		return accessTokenClaims{}, err
@@ -299,6 +300,18 @@ func audienceContains(raw json.RawMessage, want string) bool {
 	}
 	for _, value := range many {
 		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func audienceAccepted(raw json.RawMessage, audience string, allowed []string) bool {
+	if audienceContains(raw, audience) {
+		return true
+	}
+	for _, item := range allowed {
+		if audienceContains(raw, item) {
 			return true
 		}
 	}

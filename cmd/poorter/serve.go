@@ -145,12 +145,13 @@ func (u userProfiles) LookupUser(ctx context.Context, sub string) (oidc.UserProf
 
 func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, error) {
 	oidcHandler := oidc.New(oidc.Options{
-		Issuer:      cfg.Issuer,
-		Audience:    cfg.Audience,
-		Keys:        db,
-		Tokens:      db,
-		Users:       userProfiles{db: db},
-		CORSOrigins: cfg.CORS.AllowedOrigins,
+		Issuer:           cfg.Issuer,
+		Audience:         cfg.Audience,
+		AllowedAudiences: cfg.AllowedResources,
+		Keys:             db,
+		Tokens:           db,
+		Users:            userProfiles{db: db},
+		CORSOrigins:      cfg.CORS.AllowedOrigins,
 	})
 	masterKey, err := keys.ParseMasterKey(cfg.Keys.MasterKey)
 	if err != nil {
@@ -160,6 +161,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 	oauthOpts := oauth.Options{
 		Issuer:                  cfg.Issuer,
 		Audience:                cfg.Audience,
+		AllowedResources:        cfg.AllowedResources,
 		Clients:                 cfg.Resolver,
 		Codes:                   db,
 		Tokens:                  db,

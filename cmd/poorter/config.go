@@ -12,6 +12,7 @@ import (
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/keys"
+	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/policy"
 	"gopkg.in/yaml.v3"
@@ -91,6 +92,7 @@ type Config struct {
 	Issuer                     string
 	Listen                     string
 	Audience                   string
+	AllowedResources           []string
 	AccessTokenLifetime        time.Duration
 	AccessTokenLifetimeRaw     string
 	RefreshIdleLifetime        time.Duration
@@ -181,6 +183,7 @@ var rootFields = map[string]fieldSpec{
 	"issuer":                          {kind: kindHTTPSURL, required: true},
 	"listen":                          {kind: kindString},
 	"audience":                        {kind: kindHTTPSURL},
+	"allowed_resources":               {kind: kindStringList},
 	"access_token_lifetime":           {kind: kindString},
 	"refresh_token_idle_lifetime":     {kind: kindString},
 	"refresh_token_absolute_lifetime": {kind: kindString},
@@ -266,6 +269,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 		return nil, err
 	}
 	if err := validateTokenSettings(path, cfg); err != nil {
+		return nil, err
+	}
+	if err := validateAllowedResources(path, cfg); err != nil {
 		return nil, err
 	}
 	if err := resolveSecrets(path, cfg, lookup); err != nil {
@@ -609,6 +615,9 @@ func buildConfig(values map[string]any) *Config {
 	if v, ok := values["audience"].(string); ok {
 		cfg.Audience = v
 	}
+	if v, ok := values["allowed_resources"].([]string); ok {
+		cfg.AllowedResources = v
+	}
 	if v, ok := values["access_token_lifetime"].(string); ok {
 		cfg.AccessTokenLifetimeRaw = v
 	}
@@ -763,6 +772,24 @@ func validateCORS(file string, cfg *Config) error {
 		normalized = append(normalized, got)
 	}
 	cfg.CORS.AllowedOrigins = normalized
+	return nil
+}
+
+func validateAllowedResources(file string, cfg *Config) error {
+	seen := map[string]struct{}{}
+	normalized := make([]string, 0, len(cfg.AllowedResources))
+	for i, resource := range cfg.AllowedResources {
+		path := fmt.Sprintf("allowed_resources[%d]", i)
+		if !oauth.ValidResource(resource) {
+			return configErrorf(file, "invalid value for key %q", path)
+		}
+		if _, dup := seen[resource]; dup {
+			return configErrorf(file, "duplicate value for key %q", "allowed_resources")
+		}
+		seen[resource] = struct{}{}
+		normalized = append(normalized, resource)
+	}
+	cfg.AllowedResources = normalized
 	return nil
 }
 

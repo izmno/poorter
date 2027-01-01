@@ -28,7 +28,10 @@ const (
 	testRedirect  = "https://app.example.com/callback"
 	testChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 	testResource  = "https://mcp.example.com/mcp"
+	testResource2 = "https://mcp2.example.com/mcp"
 )
+
+var testAllowedResources = []string{testResource, testResource2}
 
 func TestAUTH01UnknownClientShowsErrorPage(t *testing.T) {
 	h, _ := testHandler(t, store.DriverSQLite, true)
@@ -406,10 +409,12 @@ func testHandlerAt(t *testing.T, driver string, signIn bool, now func() time.Tim
 		t.Fatal(err)
 	}
 	opts := Options{
-		Issuer:  testIssuer,
-		Clients: resolver,
-		Codes:   st,
-		Now:     now,
+		Issuer:           testIssuer,
+		Audience:         "https://api.example.com",
+		AllowedResources: testAllowedResources,
+		Clients:          resolver,
+		Codes:            st,
+		Now:              now,
 	}
 	if signIn {
 		opts.SignIn = func(context.Context, *http.Request) (SignInResult, error) {
@@ -430,7 +435,7 @@ func testHandlerWithClients(t *testing.T, list []clients.Client, signIn bool) *H
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := Options{Issuer: testIssuer, Clients: resolver, Codes: st}
+	opts := Options{Issuer: testIssuer, AllowedResources: testAllowedResources, Clients: resolver, Codes: st}
 	if signIn {
 		opts.SignIn = func(context.Context, *http.Request) (SignInResult, error) {
 			return SignInResult{Subject: "user-1"}, nil
@@ -579,7 +584,7 @@ func TestInvalidResourceRejected(t *testing.T) {
 
 func TestValidHTTPSResourceAcceptedAndStored(t *testing.T) {
 	h, st := testHandler(t, store.DriverSQLite, true)
-	rec := getAuthorize(t, h, validQuery("state=xyz", "resource="+url.QueryEscape(testResource), "resource="+url.QueryEscape(testResource)))
+	rec := getAuthorize(t, h, validQuery("state=xyz", "resource="+url.QueryEscape(testResource)))
 	if rec.Code != http.StatusFound {
 		t.Fatalf("status = %d", rec.Code)
 	}

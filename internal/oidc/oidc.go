@@ -57,28 +57,30 @@ type UserLookup interface {
 
 // Options configures the discovery, metadata, JWKS and UserInfo handler.
 type Options struct {
-	Issuer      string
-	Audience    string
-	Keys        KeyStore
-	Tokens      TokenStatus
-	Users       UserLookup
-	Overlap     time.Duration
-	Now         func() time.Time
-	CORSOrigins []string
+	Issuer           string
+	Audience         string
+	AllowedAudiences []string
+	Keys             KeyStore
+	Tokens           TokenStatus
+	Users            UserLookup
+	Overlap          time.Duration
+	Now              func() time.Time
+	CORSOrigins      []string
 }
 
 // Handler serves discovery, OAuth metadata, JWKS and UserInfo.
 type Handler struct {
-	issuer      string
-	audience    string
-	jwksURI     string
-	keys        KeyStore
-	tokens      TokenStatus
-	users       UserLookup
-	overlap     time.Duration
-	now         func() time.Time
-	corsOrigins []string
-	mux         *http.ServeMux
+	issuer           string
+	audience         string
+	allowedAudiences []string
+	jwksURI          string
+	keys             KeyStore
+	tokens           TokenStatus
+	users            UserLookup
+	overlap          time.Duration
+	now              func() time.Time
+	corsOrigins      []string
+	mux              *http.ServeMux
 
 	mu         sync.RWMutex
 	registered []Endpoint
@@ -102,18 +104,19 @@ func New(opts Options) *Handler {
 		now = func() time.Time { return time.Now().UTC() }
 	}
 	h := &Handler{
-		issuer:      issuer,
-		audience:    audience,
-		jwksURI:     jwksURI(issuer),
-		keys:        opts.Keys,
-		tokens:      opts.Tokens,
-		users:       opts.Users,
-		overlap:     overlap,
-		now:         now,
-		corsOrigins: normalizeCORSOrigins(opts.CORSOrigins),
-		mux:         http.NewServeMux(),
-		kinds:       map[Kind]struct{}{},
-		paths:       map[string]struct{}{},
+		issuer:           issuer,
+		audience:         audience,
+		allowedAudiences: append([]string(nil), opts.AllowedAudiences...),
+		jwksURI:          jwksURI(issuer),
+		keys:             opts.Keys,
+		tokens:           opts.Tokens,
+		users:            opts.Users,
+		overlap:          overlap,
+		now:              now,
+		corsOrigins:      normalizeCORSOrigins(opts.CORSOrigins),
+		mux:              http.NewServeMux(),
+		kinds:            map[Kind]struct{}{},
+		paths:            map[string]struct{}{},
 	}
 	h.mux.HandleFunc(discoveryPath, h.serveDiscovery)
 	h.mux.HandleFunc(metadataPath, h.serveMetadata)

@@ -45,6 +45,13 @@ token_rate_limit: 60
 
 `audience` is the default access-token audience until resource indicators set `aud`. When it is omitted, the audience is the issuer.
 
+```yaml
+allowed_resources:
+  - https://mcp.example.com/mcp
+```
+
+`allowed_resources` lists resource indicators that `/authorize` and `/token` may accept. Each value is an absolute URI without a fragment. A request `resource` must match a listed value exactly. An unlisted or mismatched `resource` is refused with `invalid_target`. When the list is omitted or empty, every `resource` is refused. A request without `resource` keeps the default audience.
+
 `access_token_lifetime` is a Go duration in whole seconds. The default is `10m`. Values shorter than `1m` or longer than `10m` are refused, matching the retired-key JWKS overlap so tokens never outlive their published key.
 
 `refresh_token_idle_lifetime` is a Go duration in whole seconds. The default is `336h` (14 days). A refresh token that is unused for longer than this lifetime is refused.

@@ -279,10 +279,11 @@ func postForm(h http.Handler, path string, form url.Values) *httptest.ResponseRe
 func userinfoStatus(t *testing.T, env *tokenEnv, access string) int {
 	t.Helper()
 	h := oidc.New(oidc.Options{
-		Issuer:   testIssuer,
-		Audience: testAudience,
-		Keys:     env.store,
-		Tokens:   env.store,
+		Issuer:           testIssuer,
+		Audience:         testAudience,
+		AllowedAudiences: testAllowedResources,
+		Keys:             env.store,
+		Tokens:           env.store,
 	})
 	req := httptest.NewRequest(http.MethodGet, "/userinfo", nil)
 	req.Header.Set("Authorization", "Bearer "+access)

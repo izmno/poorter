@@ -9,12 +9,13 @@ import (
 // AccessTokenVerification configures the shared access-token verification path
 // used by UserInfo and token revocation.
 type AccessTokenVerification struct {
-	Issuer      string
-	Audience    string
-	Keys        KeyStore
-	Now         time.Time
-	Overlap     time.Duration
-	CheckExpiry bool
+	Issuer           string
+	Audience         string
+	AllowedAudiences []string
+	Keys             KeyStore
+	Now              time.Time
+	Overlap          time.Duration
+	CheckExpiry      bool
 }
 
 // VerifiedAccessToken is an access token whose signature, algorithm, issuer
@@ -69,7 +70,7 @@ func VerifyAccessToken(ctx context.Context, opts AccessTokenVerification, raw st
 	if claims.Iss != issuer {
 		return VerifiedAccessToken{}, errInvalidAccessToken
 	}
-	if !audienceContains(claims.Aud, opts.Audience) {
+	if !audienceAccepted(claims.Aud, opts.Audience, opts.AllowedAudiences) {
 		return VerifiedAccessToken{}, errInvalidAccessToken
 	}
 	if claims.Sub == "" || claims.JTI == "" || claims.Exp == nil {

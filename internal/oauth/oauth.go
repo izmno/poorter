@@ -169,6 +169,7 @@ type Options struct {
 	SignIn                  SignInFunc
 	BeginSignIn             BeginSignInFunc
 	AllowResource           AllowResourceFunc
+	AllowedResources        []string
 	AccessTokenLifetime     time.Duration
 	RefreshIdleLifetime     time.Duration
 	RefreshAbsoluteLifetime time.Duration
@@ -195,6 +196,7 @@ type Handler struct {
 	signIn                   SignInFunc
 	beginSignIn              BeginSignInFunc
 	allowResource            AllowResourceFunc
+	allowedResources         []string
 	accessTokenLifetime      time.Duration
 	refreshIdleLifetime      time.Duration
 	refreshAbsoluteLifetime  time.Duration
@@ -243,6 +245,11 @@ func New(opts Options) *Handler {
 	if logf == nil {
 		logf = func(msg string) { log.Print(msg) }
 	}
+	allowed := append([]string(nil), opts.AllowedResources...)
+	allow := opts.AllowResource
+	if allow == nil {
+		allow = allowedResourceSet(allowed)
+	}
 	h := &Handler{
 		issuer:                  issuer,
 		audience:                audience,
@@ -256,7 +263,8 @@ func New(opts Options) *Handler {
 		signer:                  opts.Signer,
 		signIn:                  opts.SignIn,
 		beginSignIn:             opts.BeginSignIn,
-		allowResource:           opts.AllowResource,
+		allowResource:           allow,
+		allowedResources:        allowed,
 		accessTokenLifetime:     lifetime,
 		refreshIdleLifetime:     idle,
 		refreshAbsoluteLifetime: absolute,
@@ -394,10 +402,15 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resources, ok := h.normalizeResources(query["resource"])
+	resource, hasResource, ok := h.parseResourceValues(query["resource"])
 	if !ok {
+		h.log("invalid_target")
 		h.redirectError(w, safeRedirect, "invalid_target", "resource is invalid", state, hasState)
 		return
+	}
+	var resources []string
+	if hasResource {
+		resources = []string{resource}
 	}
 
 	pending := PendingAuthorization{
@@ -757,24 +770,69 @@ func containsScope(scopes []string, want string) bool {
 	return false
 }
 
-func (h *Handler) normalizeResources(values []string) ([]string, bool) {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, value := range values {
-		normalized, ok := normalizeResource(value)
-		if !ok {
-			return nil, false
-		}
-		if h.allowResource != nil && !h.allowResource(normalized) {
-			return nil, false
-		}
-		if _, dup := seen[normalized]; dup {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		out = append(out, normalized)
+func (h *Handler) parseResourceValues(values []string) (resource string, present bool, ok bool) {
+	if len(values) == 0 {
+		return "", false, true
 	}
-	return out, true
+	if len(values) > 1 {
+		return "", true, false
+	}
+	parsed, valid := normalizeResource(values[0])
+	if !valid || !h.resourceAllowed(parsed) {
+		return "", true, false
+	}
+	return parsed, true, true
+}
+
+func (h *Handler) resourceAllowed(resource string) bool {
+	if h.allowResource == nil {
+		return false
+	}
+	return h.allowResource(resource)
+}
+
+func (h *Handler) audienceForTokenRequest(stored string, values []string) (string, bool) {
+	requested, present, ok := h.parseResourceValues(values)
+	if !ok {
+		return "", false
+	}
+	grant := grantResource(stored)
+	if grant != "" && !h.resourceAllowed(grant) {
+		return "", false
+	}
+	if present && requested != grant {
+		return "", false
+	}
+	if grant != "" {
+		return grant, true
+	}
+	return h.audience, true
+}
+
+func grantResource(stored string) string {
+	resources := DecodeResources(stored)
+	if len(resources) == 1 {
+		return resources[0]
+	}
+	return ""
+}
+
+func allowedResourceSet(allowed []string) AllowResourceFunc {
+	set := make(map[string]struct{}, len(allowed))
+	for _, item := range allowed {
+		set[item] = struct{}{}
+	}
+	return func(resource string) bool {
+		_, ok := set[resource]
+		return ok
+	}
+}
+
+// ValidResource reports whether raw is an absolute resource URI without a
+// fragment. Comparison of resources uses the exact request or config string.
+func ValidResource(raw string) bool {
+	_, ok := normalizeResource(raw)
+	return ok
 }
 
 func normalizeResource(raw string) (string, bool) {
@@ -798,18 +856,7 @@ func normalizeResource(raw string) (string, bool) {
 	default:
 		return "", false
 	}
-	clean := &url.URL{
-		Scheme:   scheme,
-		Host:     strings.ToLower(u.Host),
-		Path:     u.Path,
-		RawPath:  u.RawPath,
-		RawQuery: u.RawQuery,
-	}
-	normalized := clean.String()
-	if normalized == "" || len(normalized) > maxResourceBytes {
-		return "", false
-	}
-	return normalized, true
+	return raw, true
 }
 
 func encodeResources(resources []string) string {
@@ -823,7 +870,7 @@ func encodeResources(resources []string) string {
 	return string(body)
 }
 
-// DecodeResources returns the normalised resource list stored with a code.
+// DecodeResources returns the resource list stored with a code.
 func DecodeResources(stored string) []string {
 	if strings.TrimSpace(stored) == "" {
 		return nil

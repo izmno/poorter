@@ -34,6 +34,16 @@ func TestMetadataEndpointReturnsJSON(t *testing.T) {
 	}
 }
 
+func TestRES09MetadataAdvertisesIss(t *testing.T) {
+	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
+	for _, path := range []string{metadataPath, discoveryPath} {
+		body := fetchJSON(t, h, path)
+		if body["authorization_response_iss_parameter_supported"] != true {
+			t.Fatalf("%s authorization_response_iss_parameter_supported = %v", path, body["authorization_response_iss_parameter_supported"])
+		}
+	}
+}
+
 func TestMetadataMatchesOIDCDiscovery(t *testing.T) {
 	h := New(Options{Issuer: testIssuer, Keys: staticKeys{}})
 	discovery := fetchJSON(t, h, discoveryPath)

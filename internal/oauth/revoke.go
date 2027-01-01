@@ -87,12 +87,13 @@ func (h *Handler) lookupAccessTokenGrant(r *http.Request, token string) (grantID
 		return "", "", false, nil
 	}
 	verified, verifyErr := oidc.VerifyAccessToken(r.Context(), oidc.AccessTokenVerification{
-		Issuer:      h.issuer,
-		Audience:    h.audience,
-		Keys:        h.keys,
-		Now:         h.now(),
-		Overlap:     oidc.DefaultOverlap,
-		CheckExpiry: false,
+		Issuer:           h.issuer,
+		Audience:         h.audience,
+		AllowedAudiences: h.allowedResources,
+		Keys:             h.keys,
+		Now:              h.now(),
+		Overlap:          oidc.DefaultOverlap,
+		CheckExpiry:      false,
 	}, token)
 	if verifyErr != nil {
 		if errors.Is(verifyErr, oidc.ErrAccessTokenKeysUnavailable) {
