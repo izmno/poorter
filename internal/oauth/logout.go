@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"html/template"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,47 +13,8 @@ import (
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
+	"github.com/izmno/poorter/internal/web"
 )
-
-var signedOutPageTemplate = template.Must(template.New("signed-out").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Signed out</title>
-</head>
-<body>
-<p>You are signed out.</p>
-</body>
-</html>
-`))
-
-var logoutConfirmTemplate = template.Must(template.New("logout-confirm").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Sign out</title>
-</head>
-<body>
-<p>Sign out of this browser?</p>
-<form method="post" action="{{.Action}}">
-{{range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
-{{end}}<input type="hidden" name="csrf" value="{{.CSRF}}">
-<button type="submit">Sign out</button>
-</form>
-</body>
-</html>
-`))
-
-type logoutConfirmField struct {
-	Name  string
-	Value string
-}
-
-type logoutConfirmData struct {
-	Action string
-	CSRF   string
-	Fields []logoutConfirmField
-}
 
 type logoutRequest struct {
 	hint          string
@@ -73,7 +33,7 @@ type logoutRequest struct {
 }
 
 func (h *Handler) serveLogout(w http.ResponseWriter, r *http.Request) {
-	setLogoutHeaders(w, false)
+	setLogoutHeaders(w)
 	req, ok := h.parseLogoutRequest(w, r)
 	if !ok {
 		return
@@ -259,43 +219,33 @@ func (h *Handler) writeLogoutConfirm(w http.ResponseWriter, r *http.Request, req
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   600,
 	})
-	fields := make([]logoutConfirmField, 0, 4)
+	fields := make([]web.LogoutField, 0, 4)
 	if req.hasHint {
-		fields = append(fields, logoutConfirmField{Name: "id_token_hint", Value: req.hint})
+		fields = append(fields, web.LogoutField{Name: "id_token_hint", Value: req.hint})
 	}
 	if req.hasClientID {
-		fields = append(fields, logoutConfirmField{Name: "client_id", Value: req.clientID})
+		fields = append(fields, web.LogoutField{Name: "client_id", Value: req.clientID})
 	}
 	if req.hasPostLogout {
-		fields = append(fields, logoutConfirmField{Name: "post_logout_redirect_uri", Value: req.postLogoutURI})
+		fields = append(fields, web.LogoutField{Name: "post_logout_redirect_uri", Value: req.postLogoutURI})
 	}
 	if req.hasState {
-		fields = append(fields, logoutConfirmField{Name: "state", Value: req.state})
+		fields = append(fields, web.LogoutField{Name: "state", Value: req.state})
 	}
 	action := logoutPath
 	if prefix := issuerPath(h.issuer); prefix != "" {
 		action = prefix + logoutPath
 	}
-	setLogoutHeaders(w, true)
+	origin := ""
 	if target, ok := h.logoutRedirectTarget(r, req); ok {
-		w.Header().Set("Content-Security-Policy", logoutConfirmCSP(target))
+		origin = redirectOrigin(target)
 	}
-	w.Header().Set("Referrer-Policy", "same-origin")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_ = logoutConfirmTemplate.Execute(w, logoutConfirmData{
+	web.SetHeaders(w, web.LogoutConfirmHeaders(origin))
+	web.WriteLogoutConfirm(w, http.StatusOK, web.LogoutConfirmPage{
 		Action: action,
 		CSRF:   token,
 		Fields: fields,
 	})
-}
-
-func logoutConfirmCSP(target string) string {
-	origin := redirectOrigin(target)
-	if origin == "" {
-		return logoutFormCSP
-	}
-	return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " + origin
 }
 
 func redirectOrigin(target string) string {
@@ -363,51 +313,26 @@ func writeLogoutRedirect(w http.ResponseWriter, redirectURI string, params url.V
 		writeSignedOutPage(w)
 		return
 	}
-	setLogoutHeaders(w, false)
+	setLogoutHeaders(w)
 	if status == http.StatusSeeOther {
-		w.Header().Set("Content-Security-Policy", logoutRedirectCSP(target))
+		web.SetHeaders(w, web.LogoutRedirectHeaders(redirectOrigin(target)))
 	}
 	w.Header().Set("Location", target)
 	w.WriteHeader(status)
 }
 
-func logoutRedirectCSP(target string) string {
-	origin := redirectOrigin(target)
-	if origin == "" {
-		return errorPageCSP
-	}
-	return "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " + origin
-}
-
 func writeSignedOutPage(w http.ResponseWriter) {
-	setLogoutHeaders(w, false)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_ = signedOutPageTemplate.Execute(w, nil)
+	setLogoutHeaders(w)
+	web.WriteSignedOut(w, http.StatusOK)
 }
 
 func writeLogoutError(w http.ResponseWriter) {
-	setLogoutHeaders(w, false)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusInternalServerError)
-	_ = signedOutPageTemplate.Execute(w, nil)
+	setLogoutHeaders(w)
+	web.WriteSignedOut(w, http.StatusInternalServerError)
 }
 
-func setLogoutHeaders(w http.ResponseWriter, form bool) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	if form {
-		w.Header().Set("Content-Security-Policy", logoutFormCSP)
-	} else {
-		w.Header().Set("Content-Security-Policy", errorPageCSP)
-	}
-	if form {
-		w.Header().Set("Referrer-Policy", "same-origin")
-	} else {
-		w.Header().Set("Referrer-Policy", "no-referrer")
-	}
+func setLogoutHeaders(w http.ResponseWriter) {
+	web.SetHeaders(w, web.SignedOutHeaders())
 }
 
 func clearLogoutCookies(w http.ResponseWriter) {

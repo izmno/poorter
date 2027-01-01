@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"html/template"
 	"log"
 	"net/http"
 	"net/url"
@@ -21,6 +20,7 @@ import (
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/fetch"
 	"github.com/izmno/poorter/internal/store"
+	"github.com/izmno/poorter/internal/web"
 )
 
 const (
@@ -42,9 +42,6 @@ const (
 	codeBytes                      = 32
 	maxNonceChars                  = 512
 	maxResourceBytes               = 2048
-
-	errorPageCSP  = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-	logoutFormCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 
 var allowedScopes = map[string]struct{}{
@@ -53,18 +50,6 @@ var allowedScopes = map[string]struct{}{
 	"email":          {},
 	"offline_access": {},
 }
-
-var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Authorization error</title>
-</head>
-<body>
-<p>The authorization request cannot be completed.</p>
-</body>
-</html>
-`))
 
 // CodeStore persists hashed authorization codes.
 type CodeStore interface {
@@ -344,7 +329,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.isLogoutPath(r.URL.Path) && r.Method != http.MethodGet && r.Method != http.MethodPost {
-		setLogoutHeaders(w, false)
+		setLogoutHeaders(w)
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -734,18 +719,11 @@ func Consume(ctx context.Context, codes CodeStore, code string, now time.Time) (
 
 func writeErrorPage(w http.ResponseWriter) {
 	setAuthorizeHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusBadRequest)
-	_ = errorPageTemplate.Execute(w, nil)
+	web.WriteAuthorizationError(w, http.StatusBadRequest)
 }
 
 func setAuthorizeHeaders(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", errorPageCSP)
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	web.SetHeaders(w, web.ErrorHeaders())
 }
 
 func appendQuery(raw string, params url.Values) string {

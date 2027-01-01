@@ -1,0 +1,8 @@
+{{define "logout-confirm"}}{{template "layout-start" .}}
+<p>Sign out of this browser?</p>
+<form method="post" action="{{.Action}}">
+{{range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+{{end}}<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button type="submit">Sign out</button>
+</form>
+{{template "layout-end" .}}{{end}}

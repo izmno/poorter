@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
-	"html/template"
 	"log"
 	"net"
 	"net/http"
@@ -20,6 +19,7 @@ import (
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
+	"github.com/izmno/poorter/internal/web"
 )
 
 const (
@@ -30,46 +30,6 @@ const (
 	maxBodyBytes    = 8 << 10
 	defaultRate     = 60
 	maxTrackedIPs   = 4096
-
-	pageCSP = "default-src 'none'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-)
-
-var (
-	consentPageTemplate = template.Must(template.New("consent").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Authorize {{.ClientName}}</title>
-</head>
-<body>
-<p>{{.ClientName}} is requesting access.</p>
-<p>Scopes: {{.Scope}}</p>
-<p>Resource: {{.Resource}}</p>
-<form method="post" action="{{.Action}}">
-<input type="hidden" name="consent_request" value="{{.RequestID}}">
-<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-<input type="hidden" name="client_id" value="{{.ClientID}}">
-<input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
-<input type="hidden" name="scope" value="{{.Scope}}">
-<input type="hidden" name="resource" value="{{.Resource}}">
-<input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
-<button type="submit" name="decision" value="approve">Approve</button>
-<button type="submit" name="decision" value="deny">Deny</button>
-</form>
-</body>
-</html>
-`))
-	errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Authorization error</title>
-</head>
-<body>
-<p>The authorization request cannot be completed.</p>
-</body>
-</html>
-`))
 )
 
 type sessionCtxKey struct{}
@@ -149,18 +109,6 @@ type Handler struct {
 	randRead                func([]byte) (int, error)
 	log                     func(msg string)
 	mux                     *http.ServeMux
-}
-
-type pageData struct {
-	ClientName    string
-	ClientID      string
-	RedirectURI   string
-	Scope         string
-	Resource      string
-	CodeChallenge string
-	RequestID     string
-	CSRFToken     string
-	Action        string
 }
 
 // New returns a consent handler for the configured issuer.
@@ -308,9 +256,7 @@ func (h *Handler) StartConsent(w http.ResponseWriter, r *http.Request, pending o
 		writeErrorPage(w)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_ = consentPageTemplate.Execute(w, pageData{
+	web.WriteConsent(w, http.StatusOK, web.ConsentPage{
 		ClientName:    name,
 		ClientID:      pending.ClientID,
 		RedirectURI:   pending.RedirectURI,
@@ -520,40 +466,20 @@ func hashEqual(stored, got string) bool {
 
 func writeErrorPage(w http.ResponseWriter) {
 	setConsentHeaders(w)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusBadRequest)
-	_ = errorPageTemplate.Execute(w, nil)
+	web.WriteAuthorizationError(w, http.StatusBadRequest)
 }
 
 func setConsentHeaders(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", pageCSP)
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	web.SetHeaders(w, web.ConsentErrorHeaders())
 }
 
 func setConsentPageHeaders(w http.ResponseWriter, redirectURI string) bool {
-	csp, ok := consentPageCSP(redirectURI)
+	origin, ok := redirectOrigin(redirectURI)
 	if !ok {
 		return false
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", csp)
-	w.Header().Set("Referrer-Policy", "same-origin")
+	web.SetHeaders(w, web.ConsentPageHeaders(origin))
 	return true
-}
-
-func consentPageCSP(redirectURI string) (string, bool) {
-	origin, ok := redirectOrigin(redirectURI)
-	if !ok {
-		return "", false
-	}
-	return "default-src 'none'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " + origin, true
 }
 
 func redirectOrigin(redirectURI string) (string, bool) {
