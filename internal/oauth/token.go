@@ -90,6 +90,11 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusUnauthorized, "invalid_client", usedBasic)
 		return
 	}
+	if _, _, ok := h.parseResourceValues(r.PostForm["resource"]); !ok {
+		h.log("invalid_target")
+		writeTokenError(w, http.StatusBadRequest, "invalid_target", false)
+		return
+	}
 
 	code, hasCode := formValue(r.PostForm, "code")
 	redirectURI, hasRedirect := formValue(r.PostForm, "redirect_uri")
@@ -139,6 +144,12 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
+	audience, resourceOK := h.audienceForTokenRequest(rec.Resource, r.PostForm["resource"])
+	if !resourceOK {
+		h.log("invalid_target")
+		writeTokenError(w, http.StatusBadRequest, "invalid_target", false)
+		return
+	}
 	if rec.RedirectURIRequested && (!hasRedirect || redirectURI == "") {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
@@ -177,7 +188,7 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		Nonce:    consumed.Nonce,
 		AuthTime: consumed.AuthTime,
 		IssuedAt: consumed.IssuedAt,
-	}, client.ID, now)
+	}, client.ID, audience, now)
 	if err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
@@ -280,7 +291,7 @@ func (h *Handler) authenticateTokenClient(r *http.Request) (clients.Client, bool
 	return client, hasBasic, ""
 }
 
-func (h *Handler) issueTokens(r *http.Request, rec tokenSubject, clientID string, now time.Time) (accessToken, idToken, jti string, expiresIn int64, err error) {
+func (h *Handler) issueTokens(r *http.Request, rec tokenSubject, clientID, audience string, now time.Time) (accessToken, idToken, jti string, expiresIn int64, err error) {
 	jti, err = h.randomJTI()
 	if err != nil {
 		return "", "", "", 0, err
@@ -288,6 +299,9 @@ func (h *Handler) issueTokens(r *http.Request, rec tokenSubject, clientID string
 	lifetime := h.accessTokenLifetime
 	if lifetime <= 0 {
 		lifetime = defaultAccessTokenLifetime
+	}
+	if audience == "" {
+		audience = h.audience
 	}
 	expiresIn = int64(lifetime / time.Second)
 	exp := now.Add(lifetime)
@@ -298,7 +312,7 @@ func (h *Handler) issueTokens(r *http.Request, rec tokenSubject, clientID string
 	accessClaims := map[string]any{
 		"iss":       h.issuer,
 		"sub":       rec.Subject,
-		"aud":       h.audience,
+		"aud":       audience,
 		"exp":       exp.Unix(),
 		"iat":       now.Unix(),
 		"jti":       jti,

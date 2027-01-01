@@ -260,7 +260,7 @@ func TestReplayBetweenConsumeAndStoreRevokesAndFailsFirstExchange(t *testing.T) 
 
 func TestTOK10AccessTokenFormat(t *testing.T) {
 	env := newTokenEnv(t, store.DriverSQLite, nil)
-	code := env.issue(t, "scope="+url.QueryEscape("openid profile"), "nonce="+testNonce, "resource="+url.QueryEscape(testResource))
+	code := env.issue(t, "scope="+url.QueryEscape("openid profile"), "nonce="+testNonce)
 	rec := env.post(t, publicTokenForm(code, testVerifier))
 	assertTokenOK(t, rec)
 	access := decodeTokenBody(t, rec)["access_token"].(string)
@@ -511,6 +511,7 @@ func newTokenEnvAt(t *testing.T, driver string, list []clients.Client, now func(
 	opts := Options{
 		Issuer:              testIssuer,
 		Audience:            testAudience,
+		AllowedResources:    testAllowedResources,
 		Clients:             resolver,
 		Codes:               st,
 		Tokens:              st,

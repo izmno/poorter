@@ -54,6 +54,12 @@ func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
+	audience, resourceOK := h.audienceForTokenRequest(rec.Resource, r.PostForm["resource"])
+	if !resourceOK {
+		h.log("invalid_target")
+		writeTokenError(w, http.StatusBadRequest, "invalid_target", false)
+		return
+	}
 
 	scope := rec.Scope
 	if requested, hasScope := formValue(r.PostForm, "scope"); hasScope && strings.TrimSpace(requested) != "" {
@@ -101,7 +107,7 @@ func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request) {
 		Nonce:    previous.Nonce,
 		AuthTime: previous.AuthTime,
 		IssuedAt: previous.GrantCreatedAt,
-	}, client.ID, now)
+	}, client.ID, audience, now)
 	if err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
