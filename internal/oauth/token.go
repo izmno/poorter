@@ -232,7 +232,7 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 	if idToken != "" {
 		body.IDToken = idToken
 	}
-	if scopeContains(consumed.Scope, "offline_access") {
+	if scopeContains(consumed.Scope, "offline_access") && client.AllowsGrant("refresh_token") {
 		refreshToken, refreshErr := h.issueRefreshToken(r, consumed, now)
 		if refreshErr != nil {
 			writeTokenError(w, http.StatusInternalServerError, "server_error", false)
