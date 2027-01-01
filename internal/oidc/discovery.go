@@ -17,6 +17,7 @@ const (
 	Registration  Kind = "registration"
 	Revocation    Kind = "revocation"
 	Userinfo      Kind = "userinfo"
+	EndSession    Kind = "end_session"
 )
 
 // Endpoint is one mounted protocol handler and the capabilities it enforces.
@@ -35,6 +36,7 @@ var knownKinds = map[Kind]struct{}{
 	Registration:  {},
 	Revocation:    {},
 	Userinfo:      {},
+	EndSession:    {},
 }
 
 var knownGrantTypes = map[string]struct{}{
@@ -63,6 +65,7 @@ type metadataDocumentBody struct {
 	RegistrationEndpoint                       string   `json:"registration_endpoint,omitempty"`
 	RevocationEndpoint                         string   `json:"revocation_endpoint,omitempty"`
 	UserinfoEndpoint                           string   `json:"userinfo_endpoint,omitempty"`
+	EndSessionEndpoint                         string   `json:"end_session_endpoint,omitempty"`
 	ResponseTypesSupported                     []string `json:"response_types_supported,omitempty"`
 	SubjectTypesSupported                      []string `json:"subject_types_supported"`
 	IDTokenSigningAlgValuesSupported           []string `json:"id_token_signing_alg_values_supported"`
@@ -77,13 +80,13 @@ type metadataDocumentBody struct {
 func metadataDocument(issuer, jwksURI string, registered []Endpoint) metadataDocumentBody {
 	supported, _ := clients.AuthorizationServerMetadata()["client_id_metadata_document_supported"].(bool)
 	doc := metadataDocumentBody{
-		Issuer:                                     issuer,
-		JWKSURI:                                    jwksURI,
-		SubjectTypesSupported:                      []string{"public"},
-		IDTokenSigningAlgValuesSupported:           []string{"RS256", "ES256", "EdDSA"},
-		CodeChallengeMethodsSupported:              []string{"S256"},
-		ScopesSupported:                            []string{"openid", "profile", "email", "offline_access"},
-		ClientIDMetadataDocumentSupported:          supported,
+		Issuer:                            issuer,
+		JWKSURI:                           jwksURI,
+		SubjectTypesSupported:             []string{"public"},
+		IDTokenSigningAlgValuesSupported:  []string{"RS256", "ES256", "EdDSA"},
+		CodeChallengeMethodsSupported:     []string{"S256"},
+		ScopesSupported:                   []string{"openid", "profile", "email", "offline_access"},
+		ClientIDMetadataDocumentSupported: supported,
 		AuthorizationResponseIssParameterSupported: true,
 	}
 	for _, ep := range registered {
@@ -102,6 +105,8 @@ func metadataDocument(issuer, jwksURI string, registered []Endpoint) metadataDoc
 			doc.RevocationEndpoint = url
 		case Userinfo:
 			doc.UserinfoEndpoint = url
+		case EndSession:
+			doc.EndSessionEndpoint = url
 		}
 	}
 	return doc

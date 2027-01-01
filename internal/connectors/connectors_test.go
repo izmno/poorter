@@ -101,12 +101,14 @@ func startEnv(t *testing.T, driver string) *testEnv {
 		Issuer:      testIssuer,
 		Clients:     resolver,
 		Codes:       st,
+		Sessions:    st,
 		BeginSignIn: conn.BeginSignIn,
 		Now:         clock.Now,
 	})
 	conn.SetCompleter(oauthHandler)
 	mux := http.NewServeMux()
 	mux.Handle("/authorize", oauthHandler)
+	mux.Handle("/logout", oauthHandler)
 	mux.Handle("/callback/", conn)
 	return &testEnv{t: t, up: up, handler: mux, oauth: oauthHandler, conn: conn, store: st, clock: clock, logs: logs}
 }

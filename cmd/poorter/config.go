@@ -133,10 +133,11 @@ func configErrorf(file, format string, args ...any) *configError {
 }
 
 var clientFields = map[string]fieldSpec{
-	"client_id":         {kind: kindString, required: true},
-	"redirect_uris":     {kind: kindStringList},
-	"confidential":      {kind: kindBool},
-	"client_secret_env": {kind: kindSecret},
+	"client_id":                 {kind: kindString, required: true},
+	"redirect_uris":             {kind: kindStringList},
+	"post_logout_redirect_uris": {kind: kindStringList},
+	"confidential":              {kind: kindBool},
+	"client_secret_env":         {kind: kindSecret},
 }
 
 var connectorFields = map[string]fieldSpec{
@@ -651,6 +652,9 @@ func buildConfig(values map[string]any) *Config {
 			}
 			if v, ok := item["redirect_uris"].([]string); ok {
 				c.RedirectURIs = v
+			}
+			if v, ok := item["post_logout_redirect_uris"].([]string); ok {
+				c.PostLogoutRedirectURIs = v
 			}
 			if v, ok := item["confidential"].(bool); ok {
 				c.Confidential = v

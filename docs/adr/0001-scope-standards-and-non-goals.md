@@ -30,6 +30,7 @@ Poorter follows these standards:
 - RFC 9728
 - OIDC Core
 - OIDC Discovery
+- OIDC RP-Initiated Logout
 - the CIMD draft
 
 When a standard and a client disagree, the difference is documented and tested.

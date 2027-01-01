@@ -135,6 +135,9 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	if body["revocation_endpoint"] != "https://auth.example.com/revoke" {
 		t.Fatalf("revocation_endpoint = %v", body["revocation_endpoint"])
 	}
+	if body["end_session_endpoint"] != "https://auth.example.com/logout" {
+		t.Fatalf("end_session_endpoint = %v", body["end_session_endpoint"])
+	}
 
 	userinfo := getURL(t, "http://"+listen+"/userinfo")
 	if userinfo.status != http.StatusUnauthorized {

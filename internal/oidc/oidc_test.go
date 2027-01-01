@@ -58,7 +58,7 @@ func TestDiscoveryDocument(t *testing.T) {
 	assertStringList(t, body["code_challenge_methods_supported"], []string{"S256"})
 	assertContainsAll(t, body["scopes_supported"], []string{"openid", "profile", "email", "offline_access"})
 	for _, missing := range []string{
-		"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint",
+		"authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "registration_endpoint", "end_session_endpoint",
 		"response_types_supported", "grant_types_supported", "token_endpoint_auth_methods_supported",
 	} {
 		if _, ok := body[missing]; ok {

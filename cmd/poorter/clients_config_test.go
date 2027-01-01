@@ -8,6 +8,30 @@ import (
 	"testing"
 )
 
+func TestCheckConfigAcceptsPostLogoutRedirectURIs(t *testing.T) {
+	path := writeFile(t, "logout.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback"]
+    post_logout_redirect_uris: ["https://app.example.com/signed-out"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
+	if got.code != 0 {
+		t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+	}
+}
+
+func TestCheckConfigRefusesInvalidPostLogoutRedirectURI(t *testing.T) {
+	path := writeFile(t, "bad-logout.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["https://app.example.com/callback"]
+    post_logout_redirect_uris: ["https://evil.example.com/signed-out#x"]
+`))
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("expected non-zero exit")
+	}
+}
+
 func TestCheckConfigAcceptsStaticClients(t *testing.T) {
 	path := writeFile(t, "clients.yaml", clientsConfigYAML(`
   - client_id: web-app

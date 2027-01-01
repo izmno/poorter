@@ -71,6 +71,29 @@ session_absolute_lifetime: 168h
 
 After a successful upstream sign-in, Poorter sets a `__Host-poorter_session` cookie. The cookie is `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and host-only. The session id is stored only as a hash. A later `/authorize` from the same browser with a valid session continues as that user without another upstream sign-in. Disabling a user ends that user's sessions.
 
+## Logout
+
+`GET` or `POST /logout` ends the browser SSO session and clears the session cookie. Optional parameters are `id_token_hint`, `client_id`, `post_logout_redirect_uri`, and `state`.
+
+`id_token_hint` is accepted when it is an ID token issued by Poorter. Signature, issuer, and audience are checked against the published keys. Expiry is ignored. A valid hint identifies the client. When the hint is absent, `client_id` may identify the client.
+
+`post_logout_redirect_uri` is used only when it exactly matches a URI registered for that client. Otherwise Poorter shows a signed-out page and does not redirect. When `state` was sent and the redirect is used, `state` is added to the redirect.
+
+A `GET /logout` without a valid `id_token_hint` does not end a live session. Poorter shows a confirmation page, and the session ends only after a same-origin `POST` with the confirmation token.
+
+Refresh tokens stay valid after browser logout unless they are revoked separately.
+
+```yaml
+clients:
+  - client_id: web-app
+    redirect_uris:
+      - https://app.example.com/callback
+    post_logout_redirect_uris:
+      - https://app.example.com/signed-out
+```
+
+`post_logout_redirect_uris` lists the exact URIs that `/logout` may redirect to after sign-out. Each value follows the same URI rules as `redirect_uris`.
+
 `token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After` and do not resolve the client. The limiter tracks a bounded number of client addresses and evicts the oldest. Behind a reverse proxy, every client shares the proxy address and therefore shares one limit.
 
 ## Client ID Metadata Documents
