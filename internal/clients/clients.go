@@ -193,6 +193,9 @@ func ValidateRedirectURI(raw string) error {
 	if u.Fragment != "" {
 		return clientErrorf("redirect URI must not contain a fragment")
 	}
+	if err := validateRedirectHost(u); err != nil {
+		return err
+	}
 	if err := validateRedirectPort(u); err != nil {
 		return err
 	}
@@ -210,6 +213,16 @@ func ValidateRedirectURI(raw string) error {
 	default:
 		return clientErrorf("redirect URI must use https or loopback http")
 	}
+}
+
+func validateRedirectHost(u *url.URL) error {
+	if u.User != nil {
+		return clientErrorf("redirect URI must not contain userinfo")
+	}
+	if _, err := canonicalHost(u.Hostname()); err != nil {
+		return clientErrorf("redirect URI host is invalid")
+	}
+	return nil
 }
 
 func reservedHTTPSClientID(id string) bool {

@@ -8,6 +8,27 @@ import (
 	"time"
 )
 
+func TestConsentRequestStoresDisplayedFingerprint(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+			rec := sampleConsent("fingerprint-row", "csrf", now)
+			rec.Fingerprint = "displayed-fingerprint"
+			if err := st.InsertConsentRequest(context.Background(), rec); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.LookupConsentRequest(context.Background(), rec.RequestHash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Fingerprint != rec.Fingerprint {
+				t.Fatalf("fingerprint = %q, want %q", got.Fingerprint, rec.Fingerprint)
+			}
+		})
+	}
+}
+
 func TestConsentRequestStoredAsHashes(t *testing.T) {
 	for _, tc := range suiteTargets(t) {
 		t.Run(tc.driver, func(t *testing.T) {

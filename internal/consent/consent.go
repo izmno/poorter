@@ -252,6 +252,10 @@ func (h *Handler) StartConsent(w http.ResponseWriter, r *http.Request, pending o
 		writeErrorPage(w)
 		return
 	}
+	displayedFingerprint := ""
+	if isCIMDClient(client) {
+		displayedFingerprint = Fingerprint(client)
+	}
 	if h.requests == nil || h.requests.InsertConsentRequest(r.Context(), store.ConsentRequest{
 		RequestHash:          store.HashConsentSecret(requestID),
 		CSRFHash:             store.HashConsentSecret(csrf),
@@ -267,6 +271,7 @@ func (h *Handler) StartConsent(w http.ResponseWriter, r *http.Request, pending o
 		Scope:                pending.Scope,
 		Nonce:                pending.Nonce,
 		RedirectURIRequested: pending.RedirectRequested,
+		Fingerprint:          displayedFingerprint,
 		AuthTime:             authTime,
 		CreatedAt:            now,
 		ExpiresAt:            now.Add(requestLifetime),
@@ -349,6 +354,21 @@ func (h *Handler) serveConsent(w http.ResponseWriter, r *http.Request) {
 		writeErrorPage(w)
 		return
 	}
+	if decision == "approve" {
+		changed, err := h.cimdFingerprintChanged(r, rec)
+		if err != nil {
+			writeErrorPage(w)
+			return
+		}
+		if changed {
+			if _, consumeErr := h.requests.ConsumeConsentRequest(r.Context(), rec.RequestHash, now); consumeErr != nil {
+				writeErrorPage(w)
+				return
+			}
+			h.StartConsent(w, r, pendingFromConsent(rec), rec.UserID, rec.AuthTime)
+			return
+		}
+	}
 	consumed, err := h.requests.ConsumeConsentRequest(r.Context(), rec.RequestHash, now)
 	if err != nil {
 		writeErrorPage(w)
@@ -364,31 +384,38 @@ func (h *Handler) serveConsent(w http.ResponseWriter, r *http.Request) {
 		h.finisher.RedirectAuthorizationError(w, pending, "access_denied", "the user denied the request")
 		return
 	}
-	if err := h.storeCIMDFingerprint(r, consumed); err != nil {
+	if err := h.storeCIMDFingerprint(r.Context(), consumed); err != nil {
 		writeErrorPage(w)
 		return
 	}
 	h.finisher.IssueApprovedAuthorization(w, r, pending, consumed.UserID, consumed.AuthTime)
 }
 
-func (h *Handler) storeCIMDFingerprint(r *http.Request, rec store.ConsentRequest) error {
+func (h *Handler) cimdFingerprintChanged(r *http.Request, rec store.ConsentRequest) (bool, error) {
 	if h.clients == nil {
-		return nil
+		return rec.Fingerprint != "", nil
 	}
 	client, err := h.clients.Resolve(r.Context(), rec.ClientID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !isCIMDClient(client) {
+		return false, nil
+	}
+	return rec.Fingerprint == "" || Fingerprint(client) != rec.Fingerprint, nil
+}
+
+func (h *Handler) storeCIMDFingerprint(ctx context.Context, rec store.ConsentRequest) error {
+	if rec.Fingerprint == "" {
 		return nil
 	}
 	if h.fingerprints == nil {
 		return store.ErrConsentFingerprintNotFound
 	}
-	return h.fingerprints.UpsertConsentFingerprint(r.Context(), store.ConsentFingerprint{
+	return h.fingerprints.UpsertConsentFingerprint(ctx, store.ConsentFingerprint{
 		UserID:      rec.UserID,
 		ClientID:    rec.ClientID,
-		Fingerprint: Fingerprint(client),
+		Fingerprint: rec.Fingerprint,
 		ConsentedAt: h.now(),
 	})
 }

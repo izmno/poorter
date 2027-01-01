@@ -602,7 +602,7 @@ func TestCHOST01HostsShownForNonStaticClients(t *testing.T) {
 		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Example MCP", "client.example.com", "127.0.0.1", testResource, "openid", "profile"} {
+	for _, want := range []string{"Example MCP", "client.example.com", "127.0.0.1:51234", testResource, "openid", "profile"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("consent page missing %q: %s", want, body)
 		}
@@ -731,6 +731,134 @@ func TestCHOST07StaticClientsSkipConsent(t *testing.T) {
 				t.Fatal("static client was shown a consent page")
 			}
 		})
+	}
+}
+
+func TestDisplayedHostIsLowercasedWithNonDefaultPort(t *testing.T) {
+	client := clients.Client{
+		ID:           "https://CLIENT.example.com/oauth.json",
+		Name:         "Example MCP",
+		RedirectURIs: []string{"https://APP.example.com:8443/cb"},
+		CIMD:         true,
+	}
+	env := startEnv(t, store.DriverSQLite, client)
+	rec := env.completeURI(client, "https://APP.example.com:8443/cb", "xyz")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Client host: client.example.com") {
+		t.Fatalf("client_id host missing or not lowercased: %s", body)
+	}
+	if strings.Contains(body, "Client host: CLIENT.example.com") {
+		t.Fatalf("client_id host was not lowercased: %s", body)
+	}
+	if !strings.Contains(body, "Redirect host: app.example.com:8443") {
+		t.Fatalf("redirect host missing non-default port: %s", body)
+	}
+	if strings.Contains(body, "Redirect host: APP.example.com") {
+		t.Fatalf("redirect host was not lowercased: %s", body)
+	}
+}
+
+func TestDisplayedPunycodeHostStaysPunycode(t *testing.T) {
+	client := clients.Client{
+		ID:           "https://xn--exmple-cua.com/oauth.json",
+		Name:         "Example MCP",
+		RedirectURIs: []string{"https://xn--exmple-cua.com/cb"},
+		CIMD:         true,
+	}
+	env := startEnv(t, store.DriverSQLite, client)
+	rec := env.completeURI(client, "https://xn--exmple-cua.com/cb", "xyz")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "xn--exmple-cua.com") {
+		t.Fatalf("punycode host missing: %s", body)
+	}
+	if strings.Contains(body, "exämple.com") {
+		t.Fatalf("unicode host was displayed: %s", body)
+	}
+}
+
+func TestApprovalRefusesChangedDocumentBetweenShowAndPost(t *testing.T) {
+	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			client := cimdClient("Example MCP", cimdLoopbackURI)
+			resolver := &mutableResolver{client: client}
+			base := startEnv(t, driver, client)
+			env := startEnvResolver(t, base, resolver)
+			page := env.completeURI(client, cimdLoopbackURI, "xyz")
+			form := parseConsentForm(t, page.Body.String())
+			form.Set("decision", "approve")
+			changed := cimdClient("Example MCP", cimdLoopbackURI, "http://127.0.0.1:51234/other")
+			resolver.set(changed)
+			rec := env.postConsent(form, nil, testIssuer)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+			}
+			if parseQuerySafe(rec.Header().Get("Location")).Get("code") != "" {
+				t.Fatal("changed document issued a code")
+			}
+			if !strings.Contains(rec.Body.String(), `action="/consent"`) {
+				t.Fatalf("consent page was not shown again: %s", rec.Body.String())
+			}
+			codes, err := env.store.ListAuthorizationCodes(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(codes) != 0 {
+				t.Fatal("changed document stored a code")
+			}
+			if _, err := env.store.LookupConsentFingerprint(context.Background(), env.user.ID, client.ID); err == nil {
+				t.Fatal("stale approval stored a last-consent fingerprint")
+			}
+		})
+	}
+}
+
+func TestApprovalStoresDisplayedFingerprint(t *testing.T) {
+	client := cimdClient("Example MCP", cimdLoopbackURI)
+	env := startEnv(t, store.DriverSQLite, client)
+	page := env.completeURI(client, cimdLoopbackURI, "xyz")
+	listed, err := env.store.ListConsentRequests(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0].Fingerprint != Fingerprint(client) {
+		t.Fatalf("displayed fingerprint was not stored on the consent request: %+v", listed)
+	}
+	form := parseConsentForm(t, page.Body.String())
+	form.Set("decision", "approve")
+	rec := env.postConsent(form, nil, testIssuer)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	got, err := env.store.LookupConsentFingerprint(context.Background(), env.user.ID, client.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Fingerprint != listed[0].Fingerprint {
+		t.Fatalf("stored fingerprint = %q, want displayed %q", got.Fingerprint, listed[0].Fingerprint)
+	}
+}
+
+func TestNameOnlyChangeBetweenShowAndPostStillApproves(t *testing.T) {
+	client := cimdClient("Example MCP", cimdLoopbackURI)
+	resolver := &mutableResolver{client: client}
+	base := startEnv(t, store.DriverSQLite, client)
+	env := startEnvResolver(t, base, resolver)
+	page := env.completeURI(client, cimdLoopbackURI, "xyz")
+	form := parseConsentForm(t, page.Body.String())
+	form.Set("decision", "approve")
+	resolver.set(cimdClient("Renamed", cimdLoopbackURI))
+	rec := env.postConsent(form, nil, testIssuer)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("name-only change refused approval: %d %s", rec.Code, rec.Body.String())
+	}
+	if parseQuery(t, rec.Header().Get("Location")).Get("code") == "" {
+		t.Fatal("name-only change did not issue a code")
 	}
 }
 

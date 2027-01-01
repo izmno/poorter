@@ -86,10 +86,10 @@ func startPages(t *testing.T, client clients.Client) *pageEnv {
 	}
 	resolver := staticResolver{client: client}
 	consentHandler := consent.New(consent.Options{
-		Issuer:   testIssuer,
-		Requests: st,
-		Sessions: st,
-		Users:    st,
+		Issuer:       testIssuer,
+		Requests:     st,
+		Sessions:     st,
+		Users:        st,
 		Clients:      resolver,
 		Fingerprints: st,
 		Now:          func() time.Time { return now },

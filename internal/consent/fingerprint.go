@@ -53,17 +53,42 @@ func clientIDHost(clientID string) string {
 	if !clients.IsCIMDClientID(clientID) {
 		return ""
 	}
-	return urlHost(clientID)
+	return displayHost(clientID)
 }
 
 func redirectHost(redirectURI string) string {
-	return urlHost(redirectURI)
+	return displayHost(redirectURI)
 }
 
-func urlHost(raw string) string {
+func displayHost(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	return u.Hostname()
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" || port == defaultPort(u.Scheme) {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
+}
+
+func defaultPort(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
 }

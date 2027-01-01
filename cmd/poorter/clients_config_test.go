@@ -76,6 +76,19 @@ func TestCheckConfigRefusesDuplicateClientID(t *testing.T) {
 	}
 }
 
+func TestCheckConfigRefusesUnicodeAndTrailingDotRedirectURI(t *testing.T) {
+	for _, uri := range []string{"https://exämple.com/cb", "https://app.example.com./cb"} {
+		path := writeFile(t, "bad-host.yaml", clientsConfigYAML(`
+  - client_id: web-app
+    redirect_uris: ["`+uri+`"]
+`))
+		got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
+		if got.code == 0 {
+			t.Fatalf("redirect URI %q was accepted", uri)
+		}
+	}
+}
+
 func TestCheckConfigRefusesNonLoopbackHTTPRedirectURI(t *testing.T) {
 	path := writeFile(t, "http-redirect.yaml", clientsConfigYAML(`
   - client_id: web-app
