@@ -80,12 +80,13 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	if addr == "" {
 		addr = defaultListen
 	}
-	protocol, err := protocolHandler(cfg, db)
+	metrics := newMetrics()
+	protocol, err := protocolHandler(cfg, db, metrics)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "serve: cannot register protocol endpoint")
 		return 1
 	}
-	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, newMetrics())
+	handler := newServeHandler(protocol, db, cfg.Keys.MasterKey, metrics)
 	server := newHTTPServer(addr, handler)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -126,7 +127,7 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	}
 }
 
-func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
+func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, error) {
 	oidcHandler := oidc.New(oidc.Options{
 		Issuer:      cfg.Issuer,
 		Keys:        db,
@@ -138,14 +139,18 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 	}
 	defer keys.Zero(masterKey)
 	oauthOpts := oauth.Options{
-		Issuer:              cfg.Issuer,
-		Audience:            cfg.Audience,
-		Clients:             cfg.Resolver,
-		Codes:               db,
-		Tokens:              db,
-		Signer:              keys.NewSigner(db, masterKey),
-		AccessTokenLifetime: cfg.AccessTokenLifetime,
-		TokenRateLimit:      cfg.TokenRateLimit,
+		Issuer:                  cfg.Issuer,
+		Audience:                cfg.Audience,
+		Clients:                 cfg.Resolver,
+		Codes:                   db,
+		Tokens:                  db,
+		Signer:                  keys.NewSigner(db, masterKey),
+		AccessTokenLifetime:     cfg.AccessTokenLifetime,
+		RefreshIdleLifetime:     cfg.RefreshIdleLifetime,
+		RefreshAbsoluteLifetime: cfg.RefreshAbsoluteLifetime,
+		TokenRateLimit:          cfg.TokenRateLimit,
+		Refresh:                 db,
+		OnRefreshReuse:          metrics.IncRefreshReuseDetections,
 	}
 	var connHandler *connectors.Handler
 	if len(cfg.Connectors) > 0 {
@@ -190,7 +195,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Kind:        oidc.Token,
 		Path:        "/token",
 		Handler:     oauthHandler,
-		GrantTypes:  []string{"authorization_code"},
+		GrantTypes:  []string{"authorization_code", "refresh_token"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
 	}); err != nil {
 		return nil, err

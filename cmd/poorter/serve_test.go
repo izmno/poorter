@@ -126,6 +126,9 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	if body["token_endpoint"] != "https://auth.example.com/token" {
 		t.Fatalf("token_endpoint = %v", body["token_endpoint"])
 	}
+	if got, _ := body["grant_types_supported"].([]any); len(got) != 2 || got[0] != "authorization_code" || got[1] != "refresh_token" {
+		t.Fatalf("grant_types_supported = %v", body["grant_types_supported"])
+	}
 	if got, _ := body["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
 		t.Fatalf("response_types_supported = %v", body["response_types_supported"])
 	}
@@ -154,6 +157,9 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	}
 	if got, _ := metaBody["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
 		t.Fatalf("metadata response_types_supported = %v", metaBody["response_types_supported"])
+	}
+	if got, _ := metaBody["grant_types_supported"].([]any); len(got) != 2 || got[0] != "authorization_code" || got[1] != "refresh_token" {
+		t.Fatalf("metadata grant_types_supported = %v", metaBody["grant_types_supported"])
 	}
 
 	jwks := getURL(t, "http://"+listen+"/jwks")

@@ -30,11 +30,20 @@ const (
 )
 
 type tokenSuccessBody struct {
-	AccessToken string `json:"access_token"`
-	TokenType   string `json:"token_type"`
-	ExpiresIn   int64  `json:"expires_in"`
-	IDToken     string `json:"id_token,omitempty"`
-	Scope       string `json:"scope"`
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int64  `json:"expires_in"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	IDToken      string `json:"id_token,omitempty"`
+	Scope        string `json:"scope"`
+}
+
+type tokenSubject struct {
+	Subject  string
+	Scope    string
+	Nonce    string
+	AuthTime time.Time
+	IssuedAt time.Time
 }
 
 type tokenErrorBody struct {
@@ -66,6 +75,10 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 	grantType, hasGrant := formValue(r.PostForm, "grant_type")
 	if !hasGrant || grantType == "" {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
+		return
+	}
+	if grantType == "refresh_token" {
+		h.serveRefresh(w, r)
 		return
 	}
 	if grantType != "authorization_code" {
@@ -159,7 +172,13 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		h.beforeStoreToken()
 	}
 
-	accessToken, idToken, jti, expiresIn, err := h.issueTokens(r, consumed, client.ID, now)
+	accessToken, idToken, jti, expiresIn, err := h.issueTokens(r, tokenSubject{
+		Subject:  consumed.Subject,
+		Scope:    consumed.Scope,
+		Nonce:    consumed.Nonce,
+		AuthTime: consumed.AuthTime,
+		IssuedAt: consumed.IssuedAt,
+	}, client.ID, now)
 	if err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
@@ -194,6 +213,25 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if idToken != "" {
 		body.IDToken = idToken
+	}
+	if scopeContains(consumed.Scope, "offline_access") {
+		refreshToken, refreshErr := h.issueRefreshToken(r, consumed, now)
+		if refreshErr != nil {
+			writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+			return
+		}
+		body.RefreshToken = refreshToken
+		stored, getErr := h.codes.GetAuthorizationCode(r.Context(), consumed.CodeHash)
+		if getErr != nil {
+			h.log("token grant lookup after refresh issue failed")
+			writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+			return
+		}
+		if !stored.RevokedAt.IsZero() {
+			h.revokeIssuedTokens(r, consumed.CodeHash, now)
+			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+			return
+		}
 	}
 	writeTokenJSON(w, http.StatusOK, body)
 }
@@ -243,7 +281,7 @@ func (h *Handler) authenticateTokenClient(r *http.Request) (clients.Client, bool
 	return client, hasBasic, ""
 }
 
-func (h *Handler) issueTokens(r *http.Request, rec store.AuthorizationCode, clientID string, now time.Time) (accessToken, idToken, jti string, expiresIn int64, err error) {
+func (h *Handler) issueTokens(r *http.Request, rec tokenSubject, clientID string, now time.Time) (accessToken, idToken, jti string, expiresIn int64, err error) {
 	jti, err = h.randomJTI()
 	if err != nil {
 		return "", "", "", 0, err
@@ -297,12 +335,19 @@ func (h *Handler) issueTokens(r *http.Request, rec store.AuthorizationCode, clie
 }
 
 func (h *Handler) revokeIssuedTokens(r *http.Request, codeHash string, now time.Time) {
-	if h.tokens == nil || codeHash == "" {
+	if codeHash == "" {
 		return
 	}
 	ctx := context.WithoutCancel(r.Context())
-	if err := h.tokens.RevokeAccessTokensForCode(ctx, codeHash, now); err != nil {
-		h.log("token replay revocation failed")
+	if h.tokens != nil {
+		if err := h.tokens.RevokeAccessTokensForCode(ctx, codeHash, now); err != nil {
+			h.log("token replay revocation failed")
+		}
+	}
+	if h.refresh != nil {
+		if err := h.refresh.RevokeRefreshGrant(ctx, codeHash, now); err != nil {
+			h.log("refresh grant revocation failed")
+		}
 	}
 }
 
@@ -352,7 +397,7 @@ func pkceUnreserved(c byte) bool {
 
 func duplicatedTokenParam(form map[string][]string) bool {
 	for _, key := range []string{
-		"grant_type", "code", "redirect_uri", "client_id", "client_secret", "code_verifier",
+		"grant_type", "code", "redirect_uri", "client_id", "client_secret", "code_verifier", "refresh_token", "scope",
 	} {
 		if len(form[key]) > 1 {
 			return true
