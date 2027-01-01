@@ -42,6 +42,41 @@ func TestUserinfoClaimsComeFromUserStore(t *testing.T) {
 	}
 }
 
+func TestUserinfoRefusesAccessTokenAfterDisable(t *testing.T) {
+	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			dsn := filepath.Join(t.TempDir(), "userinfo.db")
+			if driver == store.DriverMySQL {
+				dsn = newOIDCMySQLDatabase(t)
+			}
+			env := newUserinfoEnvAt(t, driver, dsn, "rs256")
+			user, err := env.store.CreateOperatorUser(context.Background(), "stored@example.com", time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := env.issue(t, tokenSpec{Scope: "openid", Sub: user.ID})
+			if err := env.store.InsertAuthorizationCode(context.Background(), store.AuthorizationCode{
+				CodeHash:      env.lastCodeHash,
+				ClientID:      "web-app",
+				RedirectURI:   "https://app.example.com/callback",
+				CodeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+				Resource:      "[]",
+				Scope:         "openid",
+				Subject:       user.ID,
+				IssuedAt:      env.now,
+				ExpiresAt:     env.now.Add(time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			assertUserinfoOK(t, env.get(t, token))
+			if err := env.store.DisableUser(context.Background(), user.ID, env.now); err != nil {
+				t.Fatal(err)
+			}
+			assertInvalidToken(t, env.get(t, token), token)
+		})
+	}
+}
+
 type storeProfiles struct {
 	db *store.SQLStore
 }

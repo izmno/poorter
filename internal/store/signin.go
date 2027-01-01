@@ -39,7 +39,7 @@ func (s *SQLStore) ResolveSignIn(ctx context.Context, req SignInRequest) (User, 
 }
 
 func (s *SQLStore) resolveSignIn(ctx context.Context, req SignInRequest, attempt int) (User, error) {
-	if attempt > 5 {
+	if attempt >= 5 {
 		return User{}, ErrSignUpDenied
 	}
 	if ctx == nil {
@@ -62,6 +62,18 @@ func (s *SQLStore) resolveSignIn(ctx context.Context, req SignInRequest, attempt
 	req.Email = NormalizeEmail(req.Email)
 	if strings.TrimSpace(req.DisplayName) == "" {
 		req.DisplayName = req.Email
+	}
+	if err := checkStoredLen("issuer", req.Issuer, maxIssuerLen); err != nil {
+		return User{}, ErrSignUpDenied
+	}
+	if err := checkStoredLen("subject", req.Subject, maxSubjectLen); err != nil {
+		return User{}, ErrSignUpDenied
+	}
+	if err := checkStoredLen("display name", req.DisplayName, maxDisplayNameLen); err != nil {
+		return User{}, ErrSignUpDenied
+	}
+	if err := checkStoredLen("email", req.Email, maxEmailLen); err != nil {
+		return User{}, ErrSignUpDenied
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -287,7 +299,11 @@ func isBusy(err error) bool {
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "database is locked") ||
 		strings.Contains(msg, "sqlite_busy") ||
-		strings.Contains(msg, "busy")
+		strings.Contains(msg, "busy") ||
+		strings.Contains(msg, "deadlock") ||
+		strings.Contains(msg, "lock wait timeout") ||
+		strings.Contains(msg, "1213") ||
+		strings.Contains(msg, "1205")
 }
 
 func domainListed(email string, allowed []string) bool {

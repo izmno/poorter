@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -114,6 +115,120 @@ func TestEmailLookupIsExactOnBothDatabases(t *testing.T) {
 			}
 			if len(got) != 0 {
 				t.Fatalf("accent-folded email matched: %+v", got)
+			}
+		})
+	}
+}
+
+func TestDisableUserRevokesRefreshAndAccessTokens(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			now := time.Now().UTC()
+			user, err := st.CreateOperatorUser(context.Background(), "user@example.com", now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			codeHash := "grant-" + user.ID
+			if err := st.InsertAuthorizationCode(context.Background(), AuthorizationCode{
+				CodeHash:      codeHash,
+				ClientID:      "web-app",
+				RedirectURI:   "https://app.example.com/callback",
+				CodeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+				Resource:      "[]",
+				Scope:         "openid offline_access",
+				Subject:       user.ID,
+				IssuedAt:      now,
+				ExpiresAt:     now.Add(time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.InsertRefreshToken(context.Background(), RefreshToken{
+				TokenHash:      "refresh-" + user.ID,
+				GrantID:        codeHash,
+				ClientID:       "web-app",
+				Subject:        user.ID,
+				Scope:          "openid offline_access",
+				GrantCreatedAt: now,
+				IssuedAt:       now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.InsertAccessToken(context.Background(), AccessToken{
+				JTI:       "jti-" + user.ID,
+				CodeHash:  codeHash,
+				ExpiresAt: now.Add(10 * time.Minute),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.DisableUser(context.Background(), user.ID, now); err != nil {
+				t.Fatal(err)
+			}
+			refresh, err := st.GetRefreshToken(context.Background(), "refresh-"+user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if refresh.RevokedAt.IsZero() {
+				t.Fatal("refresh token was not revoked")
+			}
+			revoked, err := st.AccessTokenRevoked(context.Background(), "jti-"+user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !revoked {
+				t.Fatal("access token was not revoked")
+			}
+			got, err := st.GetUser(context.Background(), user.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.State != UserDisabled {
+				t.Fatalf("state = %q", got.State)
+			}
+		})
+	}
+}
+
+func TestStoredIdentityLengthsAreRejected(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			now := time.Now().UTC()
+			longEmail := strings.Repeat("a", 250) + "@example.com"
+			if _, err := st.CreateOperatorUser(context.Background(), longEmail, now); err == nil {
+				t.Fatal("long email was accepted")
+			}
+			_, err := st.ResolveSignIn(context.Background(), SignInRequest{
+				Connector:     "corp",
+				Issuer:        "https://idp.example.com",
+				Subject:       strings.Repeat("s", 256),
+				Email:         "user@example.com",
+				EmailVerified: true,
+				Policy:        PolicyOpen,
+				Now:           now,
+			})
+			if err == nil {
+				t.Fatal("long subject was accepted")
+			}
+			_, err = st.ResolveSignIn(context.Background(), SignInRequest{
+				Connector:     "corp",
+				Issuer:        "https://" + strings.Repeat("i", 510),
+				Subject:       "u-1",
+				Email:         "user@example.com",
+				EmailVerified: true,
+				DisplayName:   strings.Repeat("n", 256),
+				Policy:        PolicyOpen,
+				Now:           now,
+			})
+			if err == nil {
+				t.Fatal("long issuer or display name was accepted")
+			}
+			users, err := st.ListUsers(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(users) != 0 {
+				t.Fatalf("users = %d, want 0", len(users))
 			}
 		})
 	}

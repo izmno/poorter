@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -53,6 +54,12 @@ func (s *SQLStore) CreateOperatorUser(ctx context.Context, email string, now tim
 	email = NormalizeEmail(email)
 	if email == "" {
 		return User{}, fmt.Errorf("email is required")
+	}
+	if err := checkStoredLen("email", email, maxEmailLen); err != nil {
+		return User{}, err
+	}
+	if err := checkStoredLen("display name", email, maxDisplayNameLen); err != nil {
+		return User{}, err
 	}
 	id, err := newUserID()
 	if err != nil {
@@ -143,27 +150,81 @@ func (s *SQLStore) FindUsersByEmail(ctx context.Context, email string) ([]User, 
 	return out, nil
 }
 
-// DisableUser marks the user disabled.
+// DisableUser marks the user disabled and revokes that user's refresh-token
+// grants and access tokens in the same transaction.
 func (s *SQLStore) DisableUser(ctx context.Context, id string, now time.Time) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	now = now.UTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE poorter_users SET state = ?, updated_at = ? WHERE id = ?`,
-		UserDisabled, formatAuthorizationCodeTime(now), id)
-	if err != nil {
-		return sanitizeError(fmt.Errorf("cannot disable user: %w", err), s.dsn)
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return sanitizeError(fmt.Errorf("cannot disable user: %w", err), s.dsn)
-	}
-	if affected == 0 {
-		if _, err := s.GetUser(ctx, id); err != nil {
+	return s.withRefreshTx(ctx, func(tx refreshTx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE poorter_users SET state = ?, updated_at = ? WHERE id = ?`,
+			UserDisabled, formatAuthorizationCodeTime(now), id)
+		if err != nil {
+			return sanitizeError(fmt.Errorf("cannot disable user: %w", err), s.dsn)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return sanitizeError(fmt.Errorf("cannot disable user: %w", err), s.dsn)
+		}
+		if affected == 0 {
+			var found string
+			err := tx.QueryRowContext(ctx, `SELECT id FROM poorter_users WHERE id = ?`, id).Scan(&found)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrUserNotFound
+			}
+			if err != nil {
+				return sanitizeError(err, s.dsn)
+			}
+		}
+		grants, err := s.grantIDsForSubject(ctx, tx, id)
+		if err != nil {
 			return err
 		}
+		for _, grantID := range grants {
+			if err := s.lockRefreshGrantTx(ctx, tx, grantID); err != nil {
+				return err
+			}
+			if err := s.revokeRefreshGrantTx(ctx, tx, grantID, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *SQLStore) grantIDsForSubject(ctx context.Context, tx refreshTx, subject string) ([]string, error) {
+	seen := map[string]struct{}{}
+	var grants []string
+	add := func(query string) error {
+		rows, err := tx.QueryContext(ctx, query, subject)
+		if err != nil {
+			return sanitizeError(err, s.dsn)
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return sanitizeError(err, s.dsn)
+			}
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			grants = append(grants, id)
+		}
+		return rows.Err()
 	}
-	return nil
+	if err := add(`SELECT grant_id FROM poorter_refresh_tokens WHERE subject = ?`); err != nil {
+		return nil, err
+	}
+	if err := add(`SELECT code_hash FROM poorter_authorization_codes WHERE subject = ?`); err != nil {
+		return nil, err
+	}
+	return grants, nil
 }
 
 // DisableUsersByEmail disables every active user with email.
@@ -288,6 +349,20 @@ func scanUser(row userScanner) (User, error) {
 		return User{}, err
 	}
 	return user, nil
+}
+
+const (
+	maxDisplayNameLen = 255
+	maxEmailLen       = 320
+	maxIssuerLen      = 512
+	maxSubjectLen     = 255
+)
+
+func checkStoredLen(name, value string, max int) error {
+	if utf8.RuneCountInString(value) > max {
+		return fmt.Errorf("%s is too long", name)
+	}
+	return nil
 }
 
 // NormalizeEmail trims space and lowercases an email address.

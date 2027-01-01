@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/izmno/poorter/internal/store"
 )
 
 func TestUSR01AndUSR10UserCommands(t *testing.T) {
@@ -43,6 +46,34 @@ func TestUSR01AndUSR10UserCommands(t *testing.T) {
 	disabled := runBin(t, env, "user", "disable", "--config", cfg, "--id", id)
 	if disabled.code != 0 {
 		t.Fatalf("disable exit %d, stderr %q", disabled.code, disabled.stderr)
+	}
+	assertUserState(t, dsn, id, store.UserDisabled)
+
+	createdAgain := runBin(t, env, "user", "create", "--config", cfg, "--email", "other@example.com")
+	if createdAgain.code != 0 {
+		t.Fatalf("second create exit %d, stderr %q", createdAgain.code, createdAgain.stderr)
+	}
+	otherID := strings.TrimSpace(createdAgain.stdout)
+	byEmail := runBin(t, env, "user", "disable", "--config", cfg, "--email", "other@example.com")
+	if byEmail.code != 0 {
+		t.Fatalf("disable by email exit %d, stderr %q", byEmail.code, byEmail.stderr)
+	}
+	assertUserState(t, dsn, otherID, store.UserDisabled)
+}
+
+func assertUserState(t *testing.T, dsn, id, want string) {
+	t.Helper()
+	st, err := store.Open(context.Background(), store.DriverSQLite, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	user, err := st.GetUser(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.State != want {
+		t.Fatalf("user %s state = %q, want %q", id, user.State, want)
 	}
 }
 
