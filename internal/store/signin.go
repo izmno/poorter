@@ -38,9 +38,21 @@ func (s *SQLStore) ResolveSignIn(ctx context.Context, req SignInRequest) (User, 
 	return s.resolveSignIn(ctx, req, 0)
 }
 
+// signInRetryProbe lets a test inject a retryable database error.
+var signInRetryProbe func(attempt int) error
+
 func (s *SQLStore) resolveSignIn(ctx context.Context, req SignInRequest, attempt int) (User, error) {
 	if attempt >= 5 {
 		return User{}, ErrSignUpDenied
+	}
+	if signInRetryProbe != nil {
+		if err := signInRetryProbe(attempt); err != nil {
+			if isBusy(err) {
+				time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+				return s.resolveSignIn(ctx, req, attempt+1)
+			}
+			return User{}, err
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()

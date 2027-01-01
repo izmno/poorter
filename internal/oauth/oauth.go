@@ -75,6 +75,11 @@ type UserLookup interface {
 	UserActive(ctx context.Context, id string) (active bool, found bool, err error)
 }
 
+// TokenIssueGuard re-checks user state and grant revocation after tokens are stored.
+type TokenIssueGuard interface {
+	ConfirmTokenIssue(ctx context.Context, subject, codeHash string, now time.Time) error
+}
+
 // RefreshStore persists hashed refresh tokens and rotates them atomically.
 type RefreshStore interface {
 	InsertRefreshToken(ctx context.Context, rec store.RefreshToken) error
@@ -150,6 +155,7 @@ type Options struct {
 	Codes                   CodeStore
 	Tokens                  TokenStore
 	Users                   UserLookup
+	IssueGuard              TokenIssueGuard
 	Signer                  TokenSigner
 	SignIn                  SignInFunc
 	BeginSignIn             BeginSignInFunc
@@ -174,6 +180,7 @@ type Handler struct {
 	tokens                   TokenStore
 	refresh                  RefreshStore
 	users                    UserLookup
+	issueGuard               TokenIssueGuard
 	signer                   TokenSigner
 	signIn                   SignInFunc
 	beginSignIn              BeginSignInFunc
@@ -234,6 +241,7 @@ func New(opts Options) *Handler {
 		tokens:                  opts.Tokens,
 		refresh:                 opts.Refresh,
 		users:                   opts.Users,
+		issueGuard:              opts.IssueGuard,
 		signer:                  opts.Signer,
 		signIn:                  opts.SignIn,
 		beginSignIn:             opts.BeginSignIn,

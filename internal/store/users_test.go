@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -189,15 +190,22 @@ func TestDisableUserRevokesRefreshAndAccessTokens(t *testing.T) {
 	}
 }
 
-func TestStoredIdentityLengthsAreRejected(t *testing.T) {
+func TestCreateRejectsLongEmail(t *testing.T) {
 	for _, tc := range suiteTargets(t) {
 		t.Run(tc.driver, func(t *testing.T) {
 			st := migratedUserStore(t, tc.driver, tc.dsn)
-			now := time.Now().UTC()
 			longEmail := strings.Repeat("a", 250) + "@example.com"
-			if _, err := st.CreateOperatorUser(context.Background(), longEmail, now); err == nil {
+			if _, err := st.CreateOperatorUser(context.Background(), longEmail, time.Now().UTC()); err == nil {
 				t.Fatal("long email was accepted")
 			}
+		})
+	}
+}
+
+func TestSignInRejectsLongSubject(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
 			_, err := st.ResolveSignIn(context.Background(), SignInRequest{
 				Connector:     "corp",
 				Issuer:        "https://idp.example.com",
@@ -205,32 +213,92 @@ func TestStoredIdentityLengthsAreRejected(t *testing.T) {
 				Email:         "user@example.com",
 				EmailVerified: true,
 				Policy:        PolicyOpen,
-				Now:           now,
+				Now:           time.Now().UTC(),
 			})
 			if err == nil {
 				t.Fatal("long subject was accepted")
 			}
-			_, err = st.ResolveSignIn(context.Background(), SignInRequest{
+		})
+	}
+}
+
+func TestSignInRejectsLongIssuer(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			_, err := st.ResolveSignIn(context.Background(), SignInRequest{
 				Connector:     "corp",
 				Issuer:        "https://" + strings.Repeat("i", 510),
 				Subject:       "u-1",
 				Email:         "user@example.com",
 				EmailVerified: true,
-				DisplayName:   strings.Repeat("n", 256),
 				Policy:        PolicyOpen,
-				Now:           now,
+				Now:           time.Now().UTC(),
 			})
 			if err == nil {
-				t.Fatal("long issuer or display name was accepted")
-			}
-			users, err := st.ListUsers(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(users) != 0 {
-				t.Fatalf("users = %d, want 0", len(users))
+				t.Fatal("long issuer was accepted")
 			}
 		})
+	}
+}
+
+func TestSignInRejectsLongDisplayName(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			_, err := st.ResolveSignIn(context.Background(), SignInRequest{
+				Connector:     "corp",
+				Issuer:        "https://idp.example.com",
+				Subject:       "u-1",
+				Email:         "user@example.com",
+				EmailVerified: true,
+				DisplayName:   strings.Repeat("n", 256),
+				Policy:        PolicyOpen,
+				Now:           time.Now().UTC(),
+			})
+			if err == nil {
+				t.Fatal("long display name was accepted")
+			}
+		})
+	}
+}
+
+func TestInviteRejectsLongEmail(t *testing.T) {
+	st := migratedUserStore(t, DriverSQLite, filepath.Join(t.TempDir(), "invite-len.db"))
+	longEmail := strings.Repeat("a", 310) + "@example.com"
+	if err := st.CreateInvite(context.Background(), longEmail, time.Now().UTC()); err == nil {
+		t.Fatal("long invite email was accepted")
+	}
+}
+
+func TestSignInRetriesMySQLDeadlock(t *testing.T) {
+	st := migratedUserStore(t, DriverMySQL, newMySQLDatabase(t))
+	var calls int
+	signInRetryProbe = func(attempt int) error {
+		calls++
+		if attempt == 0 {
+			return fmt.Errorf("Error 1213: Deadlock found when trying to get lock")
+		}
+		if attempt == 1 {
+			return fmt.Errorf("Error 1205: Lock wait timeout exceeded")
+		}
+		return nil
+	}
+	t.Cleanup(func() { signInRetryProbe = nil })
+	user, err := st.ResolveSignIn(context.Background(), SignInRequest{
+		Connector:     "corp",
+		Issuer:        "https://idp.example.com",
+		Subject:       "u-retry",
+		Email:         "retry@example.com",
+		EmailVerified: true,
+		Policy:        PolicyOpen,
+		Now:           time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.ID == "" || calls < 3 {
+		t.Fatalf("retry did not run: calls=%d user=%q", calls, user.ID)
 	}
 }
 

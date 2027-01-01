@@ -158,6 +158,9 @@ func (s *SQLStore) DisableUser(ctx context.Context, id string, now time.Time) er
 	}
 	now = now.UTC()
 	return s.withRefreshTx(ctx, func(tx refreshTx) error {
+		if _, _, err := s.lockUserTx(ctx, tx, id); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE poorter_users SET state = ?, updated_at = ? WHERE id = ?`,
 			UserDisabled, formatAuthorizationCodeTime(now), id)
 		if err != nil {
@@ -189,8 +192,95 @@ func (s *SQLStore) DisableUser(ctx context.Context, id string, now time.Time) er
 				return err
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE poorter_authorization_codes
+			SET revoked_at = ?
+			WHERE subject = ? AND revoked_at IS NULL AND expires_at > ?`,
+			formatAuthorizationCodeTime(now), id, formatAuthorizationCodeTime(now)); err != nil {
+			return sanitizeError(fmt.Errorf("cannot revoke authorization code: %w", err), s.dsn)
+		}
 		return nil
 	})
+}
+
+// ConfirmTokenIssue locks the user row and reports whether tokens just stored
+// for subject and codeHash may be returned. A disabled user or a revoked code
+// or grant causes those tokens to be revoked.
+func (s *SQLStore) ConfirmTokenIssue(ctx context.Context, subject, codeHash string, now time.Time) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now = now.UTC()
+	var outcome error
+	err := s.withRefreshTx(ctx, func(tx refreshTx) error {
+		state, found, err := s.lockUserTx(ctx, tx, subject)
+		if err != nil {
+			return err
+		}
+		codeRevoked, err := s.codeRevokedTx(ctx, tx, codeHash)
+		if err != nil {
+			return err
+		}
+		grantRevoked, err := s.grantRevokedTx(ctx, tx, codeHash)
+		if err != nil {
+			return err
+		}
+		if (found && state != UserActive) || codeRevoked || grantRevoked {
+			if err := s.revokeRefreshGrantTx(ctx, tx, codeHash, now); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE poorter_authorization_codes SET revoked_at = ? WHERE code_hash = ? AND revoked_at IS NULL`,
+				formatAuthorizationCodeTime(now), codeHash); err != nil {
+				return sanitizeError(fmt.Errorf("cannot revoke authorization code: %w", err), s.dsn)
+			}
+			outcome = ErrUserDisabled
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return outcome
+}
+
+func (s *SQLStore) lockUserTx(ctx context.Context, tx refreshTx, id string) (string, bool, error) {
+	query := `SELECT state FROM poorter_users WHERE id = ?`
+	if s.driver == DriverMySQL {
+		query += ` FOR UPDATE`
+	}
+	var state string
+	err := tx.QueryRowContext(ctx, query, id).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, sanitizeError(err, s.dsn)
+	}
+	return state, true, nil
+}
+
+func (s *SQLStore) codeRevokedTx(ctx context.Context, tx refreshTx, codeHash string) (bool, error) {
+	var revoked sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT revoked_at FROM poorter_authorization_codes WHERE code_hash = ?`, codeHash).Scan(&revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, sanitizeError(err, s.dsn)
+	}
+	return revoked.Valid && revoked.String != "", nil
+}
+
+func (s *SQLStore) grantRevokedTx(ctx context.Context, tx refreshTx, grantID string) (bool, error) {
+	var revoked sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT revoked_at FROM poorter_refresh_tokens WHERE grant_id = ? AND revoked_at IS NOT NULL LIMIT 1`, grantID).Scan(&revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, sanitizeError(err, s.dsn)
+	}
+	return revoked.Valid && revoked.String != "", nil
 }
 
 func (s *SQLStore) grantIDsForSubject(ctx context.Context, tx refreshTx, subject string) ([]string, error) {

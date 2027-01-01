@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/izmno/poorter/internal/store"
 )
@@ -137,6 +138,10 @@ func parseUserEmailCommand(name string, args []string, stderr io.Writer, lookup 
 	}
 	if strings.TrimSpace(*email) == "" {
 		_, _ = fmt.Fprintf(stderr, "user %s: missing --email\n", name)
+		return "", nil, 1
+	}
+	if utf8.RuneCountInString(store.NormalizeEmail(*email)) > 320 {
+		_, _ = fmt.Fprintf(stderr, "user %s: email is too long\n", name)
 		return "", nil, 1
 	}
 	cfg, err := LoadConfig(*configPath, lookup)

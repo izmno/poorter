@@ -164,6 +164,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Codes:                   db,
 		Tokens:                  db,
 		Users:                   db,
+		IssueGuard:              db,
 		Signer:                  keys.NewSigner(db, masterKey),
 		AccessTokenLifetime:     cfg.AccessTokenLifetime,
 		RefreshIdleLifetime:     cfg.RefreshIdleLifetime,

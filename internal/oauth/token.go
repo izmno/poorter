@@ -207,7 +207,7 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !stored.RevokedAt.IsZero() {
-			h.revokeIssuedTokens(r, consumed.CodeHash, now)
+			h.rejectIssuedGrant(r, consumed.CodeHash, now)
 			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 			return
 		}
@@ -236,12 +236,49 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !stored.RevokedAt.IsZero() {
-			h.revokeIssuedTokens(r, consumed.CodeHash, now)
+			h.rejectIssuedGrant(r, consumed.CodeHash, now)
 			writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 			return
 		}
 	}
+	if refused, err := h.issuedGrantRefused(r, consumed.Subject, consumed.CodeHash, now); err != nil {
+		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
+		return
+	} else if refused {
+		h.rejectIssuedGrant(r, consumed.CodeHash, now)
+		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
+		return
+	}
 	writeTokenJSON(w, http.StatusOK, body)
+}
+
+func (h *Handler) issuedGrantRefused(r *http.Request, subject, codeHash string, now time.Time) (bool, error) {
+	if refused, err := h.subjectDisabled(r.Context(), subject); err != nil {
+		return false, err
+	} else if refused {
+		return true, nil
+	}
+	if h.issueGuard == nil {
+		return false, nil
+	}
+	if err := h.issueGuard.ConfirmTokenIssue(r.Context(), subject, codeHash, now); err != nil {
+		if errors.Is(err, store.ErrUserDisabled) {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
+}
+
+func (h *Handler) rejectIssuedGrant(r *http.Request, codeHash string, now time.Time) {
+	h.revokeIssuedTokens(r, codeHash, now)
+	if h.refresh == nil || codeHash == "" {
+		return
+	}
+	ctx := context.WithoutCancel(r.Context())
+	if err := h.refresh.RevokeRefreshGrant(ctx, codeHash, now); err != nil {
+		h.log("issued grant revocation failed")
+	}
 }
 
 func (h *Handler) subjectDisabled(ctx context.Context, subject string) (bool, error) {

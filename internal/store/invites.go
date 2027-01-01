@@ -28,6 +28,9 @@ func (s *SQLStore) CreateInvite(ctx context.Context, email string, now time.Time
 	if email == "" {
 		return fmt.Errorf("email is required")
 	}
+	if err := checkStoredLen("email", email, maxEmailLen); err != nil {
+		return err
+	}
 	now = now.UTC()
 	existing, found, err := s.lookupInvite(ctx, s.db, email)
 	if err != nil {

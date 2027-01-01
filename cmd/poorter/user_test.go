@@ -91,4 +91,8 @@ func TestUSR10InviteRequiresEmail(t *testing.T) {
 	if got.code == 0 {
 		t.Fatal("invite without email succeeded")
 	}
+	long := runBin(t, env, "user", "invite", "--config", cfg, "--email", strings.Repeat("a", 310)+"@example.com")
+	if long.code == 0 {
+		t.Fatal("long invite email was accepted")
+	}
 }
