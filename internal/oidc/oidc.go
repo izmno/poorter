@@ -1,8 +1,8 @@
 // Package oidc serves the OpenID Connect discovery document, the OAuth
-// authorization server metadata document, and the public JWKS. Published
-// URLs come from the configured issuer, never from request host headers.
-// JWKS responses contain public key parameters only. CORS is applied to
-// metadata and JWKS only for configured origins.
+// authorization server metadata document, the public JWKS, and UserInfo.
+// Published URLs come from the configured issuer, never from request host
+// headers. JWKS responses contain public key parameters only. CORS is
+// applied to metadata and JWKS only for configured origins.
 package oidc
 
 import (
@@ -37,20 +37,44 @@ type KeyStore interface {
 	ListPublishedKeyRecords(ctx context.Context) ([]store.PublishedKeyRecord, error)
 }
 
-// Options configures the discovery, metadata and JWKS handler.
+// TokenStatus reports whether a stored access-token id has been revoked.
+type TokenStatus interface {
+	AccessTokenRevoked(ctx context.Context, jti string) (bool, error)
+}
+
+// UserProfile holds the UserInfo claims that scopes may release.
+type UserProfile struct {
+	Name          string
+	Email         string
+	EmailVerified bool
+}
+
+// UserLookup loads profile claims for a subject. A missing user is not an
+// error; the lookup returns a zero profile.
+type UserLookup interface {
+	LookupUser(ctx context.Context, sub string) (UserProfile, error)
+}
+
+// Options configures the discovery, metadata, JWKS and UserInfo handler.
 type Options struct {
 	Issuer      string
+	Audience    string
 	Keys        KeyStore
+	Tokens      TokenStatus
+	Users       UserLookup
 	Overlap     time.Duration
 	Now         func() time.Time
 	CORSOrigins []string
 }
 
-// Handler serves discovery, OAuth metadata and JWKS.
+// Handler serves discovery, OAuth metadata, JWKS and UserInfo.
 type Handler struct {
 	issuer      string
+	audience    string
 	jwksURI     string
 	keys        KeyStore
+	tokens      TokenStatus
+	users       UserLookup
 	overlap     time.Duration
 	now         func() time.Time
 	corsOrigins []string
@@ -65,6 +89,10 @@ type Handler struct {
 // New returns a handler for the configured issuer.
 func New(opts Options) *Handler {
 	issuer := strings.TrimSpace(opts.Issuer)
+	audience := strings.TrimSpace(opts.Audience)
+	if audience == "" {
+		audience = strings.TrimRight(issuer, "/")
+	}
 	overlap := opts.Overlap
 	if overlap <= 0 {
 		overlap = DefaultOverlap
@@ -75,8 +103,11 @@ func New(opts Options) *Handler {
 	}
 	h := &Handler{
 		issuer:      issuer,
+		audience:    audience,
 		jwksURI:     jwksURI(issuer),
 		keys:        opts.Keys,
+		tokens:      opts.Tokens,
+		users:       opts.Users,
 		overlap:     overlap,
 		now:         now,
 		corsOrigins: normalizeCORSOrigins(opts.CORSOrigins),
@@ -140,7 +171,13 @@ func (h *Handler) registeredEndpoints() []Endpoint {
 	return out
 }
 
-// ServeHTTP writes discovery, metadata, JWKS, or an error status.
+// UserinfoHandler returns the UserInfo endpoint handler. Discovery lists
+// userinfo_endpoint only after this handler is registered.
+func (h *Handler) UserinfoHandler() http.Handler {
+	return http.HandlerFunc(h.serveUserinfo)
+}
+
+// ServeHTTP writes discovery, metadata, JWKS, UserInfo, or an error status.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isCORSPath(r.URL.Path) {
 		h.writeCORS(w, r)
