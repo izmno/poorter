@@ -110,6 +110,7 @@ func startEnv(t *testing.T, driver string) *testEnv {
 		Issuer:       testIssuer,
 		Clients:      resolver,
 		Codes:        st,
+		Sessions:     st,
 		BeginSignIn:  conn.BeginSignIn,
 		StartConsent: consentHandler.StartConsent,
 		Now:          clock.Now,
@@ -119,6 +120,7 @@ func startEnv(t *testing.T, driver string) *testEnv {
 	mux := http.NewServeMux()
 	mux.Handle("/authorize", oauthHandler)
 	mux.Handle("/consent", consentHandler)
+	mux.Handle("/logout", oauthHandler)
 	mux.Handle("/callback/", conn)
 	return &testEnv{t: t, up: up, handler: mux, oauth: oauthHandler, conn: conn, store: st, clock: clock, logs: logs}
 }
@@ -791,6 +793,7 @@ func consentMux(t *testing.T, env *testEnv, client clients.Client) http.Handler 
 		Issuer:       testIssuer,
 		Clients:      resolver,
 		Codes:        env.store,
+		Sessions:     env.store,
 		BeginSignIn:  env.conn.BeginSignIn,
 		StartConsent: consentHandler.StartConsent,
 		Now:          env.clock.Now,
@@ -800,6 +803,7 @@ func consentMux(t *testing.T, env *testEnv, client clients.Client) http.Handler 
 	mux := http.NewServeMux()
 	mux.Handle("/authorize", oauthHandler)
 	mux.Handle("/consent", consentHandler)
+	mux.Handle("/logout", oauthHandler)
 	mux.Handle("/callback/", env.conn)
 	return mux
 }

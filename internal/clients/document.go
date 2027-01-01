@@ -115,6 +115,16 @@ func parseMetadataDocument(fetchedURL string, body []byte) (Client, error) {
 		return Client{}, invalidClientDocument("invalid_client")
 	}
 
+	postLogout, err := optionalStringList(raw, "post_logout_redirect_uris", nil)
+	if err != nil {
+		return Client{}, err
+	}
+	for _, uri := range postLogout {
+		if err := ValidateRedirectURI(uri); err != nil {
+			return Client{}, documentErrorf("metadata document has an invalid post-logout redirect URI")
+		}
+	}
+
 	name, err := optionalString(raw, "client_name")
 	if err != nil {
 		return Client{}, err
@@ -129,14 +139,15 @@ func parseMetadataDocument(fetchedURL string, body []byte) (Client, error) {
 	}
 
 	return Client{
-		ID:            fetchedURL,
-		RedirectURIs:  redirects,
-		Confidential:  false,
-		PreApproved:   false,
-		Name:          name,
-		GrantTypes:    grants,
-		ResponseTypes: responses,
-		CIMD:          true,
+		ID:                     fetchedURL,
+		RedirectURIs:           redirects,
+		Confidential:           false,
+		PreApproved:            false,
+		Name:                   name,
+		GrantTypes:             grants,
+		ResponseTypes:          responses,
+		PostLogoutRedirectURIs: postLogout,
+		CIMD:                   true,
 	}, nil
 }
 

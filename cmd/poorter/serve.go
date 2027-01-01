@@ -176,6 +176,9 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		TokenRateLimit:          cfg.TokenRateLimit,
 		Refresh:                 db,
 		OnRefreshReuse:          metrics.IncRefreshReuseDetections,
+		Sessions:                db,
+		SessionIdleLifetime:     cfg.SessionIdleLifetime,
+		SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
 	}
 	consentHandler := consent.New(consent.Options{
 		Issuer:                  cfg.Issuer,
@@ -255,6 +258,13 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Kind:    oidc.Userinfo,
 		Path:    "/userinfo",
 		Handler: oidcHandler.UserinfoHandler(),
+	}); err != nil {
+		return nil, err
+	}
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:    oidc.EndSession,
+		Path:    "/logout",
+		Handler: oauthHandler,
 	}); err != nil {
 		return nil, err
 	}

@@ -1,5 +1,6 @@
-// Package oauth serves the authorization, token, and revocation endpoints,
-// issues single-use PKCE authorization codes, and rotates hashed refresh tokens.
+// Package oauth serves the authorization, token, revocation, and logout
+// endpoints, issues single-use PKCE authorization codes, and rotates hashed
+// refresh tokens.
 package oauth
 
 import (
@@ -26,6 +27,13 @@ const (
 	authorizePath                  = "/authorize"
 	tokenPath                      = "/token"
 	revokePath                     = "/revoke"
+	logoutPath                     = "/logout"
+	sessionCookieName              = "__Host-poorter_session"
+	logoutCSRFCookieName           = "__Host-poorter_logout"
+	defaultSessionIdleLifetime     = 12 * time.Hour
+	defaultSessionAbsoluteLifetime = 7 * 24 * time.Hour
+	logoutCSRFBytes                = 32
+	maxLogoutBodyBytes             = 64 << 10
 	codeLifetime                   = 60 * time.Second
 	defaultAccessTokenLifetime     = 10 * time.Minute
 	defaultRefreshIdleLifetime     = 14 * 24 * time.Hour
@@ -35,7 +43,8 @@ const (
 	maxNonceChars                  = 512
 	maxResourceBytes               = 2048
 
-	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	errorPageCSP  = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	logoutFormCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 
 var allowedScopes = map[string]struct{}{
@@ -101,6 +110,12 @@ type ClientResolver interface {
 // PublishedKeyStore loads the public signing keys used to verify access tokens.
 type PublishedKeyStore interface {
 	ListPublishedKeyRecords(ctx context.Context) ([]store.PublishedKeyRecord, error)
+}
+
+// SessionStore loads and revokes hashed browser SSO sessions.
+type SessionStore interface {
+	GetSession(ctx context.Context, sessionHash string) (store.Session, error)
+	RevokeSession(ctx context.Context, sessionHash string, now time.Time) error
 }
 
 // TokenSigner signs compact JWTs with the active signing key.
@@ -180,9 +195,12 @@ type Options struct {
 	Log                     func(msg string)
 	OnRefreshReuse          func()
 	Refresh                 RefreshStore
+	Sessions                SessionStore
+	SessionIdleLifetime     time.Duration
+	SessionAbsoluteLifetime time.Duration
 }
 
-// Handler serves GET /authorize, POST /token, and POST /revoke.
+// Handler serves GET /authorize, POST /token, POST /revoke, and /logout.
 type Handler struct {
 	issuer                   string
 	audience                 string
@@ -202,6 +220,9 @@ type Handler struct {
 	accessTokenLifetime      time.Duration
 	refreshIdleLifetime      time.Duration
 	refreshAbsoluteLifetime  time.Duration
+	sessions                 SessionStore
+	sessionIdleLifetime      time.Duration
+	sessionAbsoluteLifetime  time.Duration
 	onRefreshReuse           func()
 	limiter                  *ipLimiter
 	now                      func() time.Time
@@ -233,6 +254,14 @@ func New(opts Options) *Handler {
 	absolute := opts.RefreshAbsoluteLifetime
 	if absolute <= 0 {
 		absolute = defaultRefreshAbsoluteLifetime
+	}
+	sessionIdle := opts.SessionIdleLifetime
+	if sessionIdle <= 0 {
+		sessionIdle = defaultSessionIdleLifetime
+	}
+	sessionAbsolute := opts.SessionAbsoluteLifetime
+	if sessionAbsolute <= 0 {
+		sessionAbsolute = defaultSessionAbsoluteLifetime
 	}
 	issuer := strings.TrimRight(strings.TrimSpace(opts.Issuer), "/")
 	audience := strings.TrimSpace(opts.Audience)
@@ -271,6 +300,9 @@ func New(opts Options) *Handler {
 		accessTokenLifetime:     lifetime,
 		refreshIdleLifetime:     idle,
 		refreshAbsoluteLifetime: absolute,
+		sessions:                opts.Sessions,
+		sessionIdleLifetime:     sessionIdle,
+		sessionAbsoluteLifetime: sessionAbsolute,
 		onRefreshReuse:          opts.OnRefreshReuse,
 		limiter:                 newIPLimiter(rateLimit, time.Minute),
 		now:                     now,
@@ -281,15 +313,17 @@ func New(opts Options) *Handler {
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
 	h.mux.HandleFunc(tokenPath, h.serveToken)
 	h.mux.HandleFunc(revokePath, h.serveRevoke)
+	h.mux.HandleFunc(logoutPath, h.serveLogout)
 	if prefix := issuerPath(h.issuer); prefix != "" {
 		h.mux.HandleFunc(prefix+authorizePath, h.serveAuthorize)
 		h.mux.HandleFunc(prefix+tokenPath, h.serveToken)
 		h.mux.HandleFunc(prefix+revokePath, h.serveRevoke)
+		h.mux.HandleFunc(prefix+logoutPath, h.serveLogout)
 	}
 	return h
 }
 
-// ServeHTTP writes an authorization, token, or revocation response, or an error.
+// ServeHTTP writes an authorization, token, revocation, or logout response, or an error.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isAuthorizePath(r.URL.Path) && r.Method != http.MethodGet {
 		setAuthorizeHeaders(w)
@@ -307,6 +341,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		setTokenHeaders(w)
 		w.Header().Set("Allow", http.MethodPost)
 		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
+		return
+	}
+	if h.isLogoutPath(r.URL.Path) && r.Method != http.MethodGet && r.Method != http.MethodPost {
+		setLogoutHeaders(w, false)
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	h.mux.ServeHTTP(w, r)
@@ -334,6 +374,14 @@ func (h *Handler) isRevokePath(path string) bool {
 	}
 	prefix := issuerPath(h.issuer)
 	return prefix != "" && path == prefix+revokePath
+}
+
+func (h *Handler) isLogoutPath(path string) bool {
+	if path == logoutPath {
+		return true
+	}
+	prefix := issuerPath(h.issuer)
+	return prefix != "" && path == prefix+logoutPath
 }
 
 func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
