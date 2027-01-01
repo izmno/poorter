@@ -1,5 +1,5 @@
-// Package clients resolves static clients and Client ID Metadata Documents,
-// and matches redirect URIs.
+// Package clients resolves static clients, Client ID Metadata Documents and
+// dynamically registered clients, and matches redirect URIs.
 package clients
 
 import (
@@ -27,6 +27,7 @@ type Client struct {
 	ResponseTypes          []string
 	PostLogoutRedirectURIs []string
 	CIMD                   bool
+	Registered             bool
 	// KeyMaterial is the canonical public key material from a CIMD document.
 	// Version 1 refuses jwks and jwks_uri, so this is empty for current clients.
 	KeyMaterial string
@@ -63,6 +64,9 @@ func NewRegistry(list []Client) (*Registry, error) {
 	reg := &Registry{byID: make(map[string]Client, len(list))}
 	for _, c := range list {
 		c.PreApproved = true
+		if len(c.GrantTypes) == 0 {
+			c.GrantTypes = DefaultGrantTypes()
+		}
 		reg.byID[c.ID] = cloneClient(c)
 	}
 	return reg, nil
@@ -324,6 +328,26 @@ func MatchRedirectURI(registered, requested string) bool {
 		return true
 	}
 	return loopbackHTTPEqualIgnoringPort(registered, requested)
+}
+
+// DefaultGrantTypes is the grant list used when a client has none recorded.
+func DefaultGrantTypes() []string {
+	return []string{"authorization_code", "refresh_token"}
+}
+
+// AllowsGrant reports whether the client may use grant. An empty grant list
+// means the default list: authorization_code and refresh_token.
+func (c Client) AllowsGrant(grant string) bool {
+	grants := c.GrantTypes
+	if len(grants) == 0 {
+		grants = DefaultGrantTypes()
+	}
+	for _, item := range grants {
+		if item == grant {
+			return true
+		}
+	}
+	return false
 }
 
 // AllowsRedirectURI reports whether requested matches one of the client's

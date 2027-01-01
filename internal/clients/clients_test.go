@@ -42,6 +42,23 @@ func TestLookupByClientIDExact(t *testing.T) {
 	}
 }
 
+func TestStaticClientDefaultGrantTypes(t *testing.T) {
+	reg, err := NewRegistry([]Client{{
+		ID:           "web-app",
+		RedirectURIs: []string{"https://app.example.com/callback"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := reg.Lookup("web-app")
+	if !ok {
+		t.Fatal("web-app was not found")
+	}
+	if !got.AllowsGrant("authorization_code") || !got.AllowsGrant("refresh_token") {
+		t.Fatalf("static grant types = %v", got.GrantTypes)
+	}
+}
+
 func TestStaticClientPreApproved(t *testing.T) {
 	reg, err := NewRegistry([]Client{{
 		ID:           "web-app",

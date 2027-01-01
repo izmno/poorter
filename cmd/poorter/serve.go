@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/connectors"
 	"github.com/izmno/poorter/internal/consent"
 	"github.com/izmno/poorter/internal/keys"
@@ -82,7 +83,7 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 		addr = defaultListen
 	}
 	metrics := newMetrics()
-	protocol, err := protocolHandler(cfg, db, metrics)
+	protocol, resolver, err := protocolHandler(cfg, db, metrics)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "serve: cannot register protocol endpoint")
 		return 1
@@ -92,6 +93,7 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	go resolver.RunCleanup(sigCtx)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -144,7 +146,7 @@ func (u userProfiles) LookupUser(ctx context.Context, sub string) (oidc.UserProf
 	}, nil
 }
 
-func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, error) {
+func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, *clients.Resolver, error) {
 	oidcHandler := oidc.New(oidc.Options{
 		Issuer:           cfg.Issuer,
 		Audience:         cfg.Audience,
@@ -156,14 +158,23 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 	})
 	masterKey, err := keys.ParseMasterKey(cfg.Keys.MasterKey)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer keys.Zero(masterKey)
+	resolver, err := clients.NewResolver(clients.ResolverOptions{
+		Static:     cfg.Registry,
+		Policy:     cfg.CIMD,
+		Registered: db,
+		DCR:        cfg.DCR,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
 	oauthOpts := oauth.Options{
 		Issuer:                  cfg.Issuer,
 		Audience:                cfg.Audience,
 		AllowedResources:        cfg.AllowedResources,
-		Clients:                 cfg.Resolver,
+		Clients:                 resolver,
 		Codes:                   db,
 		Tokens:                  db,
 		Users:                   db,
@@ -185,7 +196,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Requests:                db,
 		Sessions:                db,
 		Users:                   db,
-		Clients:                 cfg.Resolver,
+		Clients:                 resolver,
 		Fingerprints:            db,
 		SessionIdleLifetime:     cfg.SessionIdleLifetime,
 		SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
@@ -221,7 +232,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 			SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		connHandler = built
 		oauthOpts.BeginSignIn = built.BeginSignIn
@@ -237,7 +248,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Handler:       oauthHandler,
 		ResponseTypes: []string{"code"},
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:        oidc.Token,
@@ -246,33 +257,47 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		GrantTypes:  []string{"authorization_code", "refresh_token"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:    oidc.Revocation,
 		Path:    "/revoke",
 		Handler: oauthHandler,
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:    oidc.Userinfo,
 		Path:    "/userinfo",
 		Handler: oidcHandler.UserinfoHandler(),
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:    oidc.EndSession,
 		Path:    "/logout",
 		Handler: oauthHandler,
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	registerHandler := clients.NewRegistrationHandler(clients.RegistrationOptions{
+		Policy:     cfg.DCR,
+		Store:      db,
+		OnRegister: metrics.IncDCRRegistrations,
+	})
+	if cfg.DCR.Enabled {
+		if err := oidcHandler.Register(oidc.Endpoint{
+			Kind:    oidc.Registration,
+			Path:    "/register",
+			Handler: registerHandler,
+		}); err != nil {
+			return nil, nil, err
+		}
 	}
 	if connHandler == nil {
-		return mountConsent(cfg.Issuer, oidcHandler, consentHandler, nil), nil
+		return mountConsent(cfg.Issuer, oidcHandler, consentHandler, nil), resolver, nil
 	}
-	return mountConsent(cfg.Issuer, oidcHandler, consentHandler, connHandler), nil
+	return mountConsent(cfg.Issuer, oidcHandler, consentHandler, connHandler), resolver, nil
 }
 
 func mountConsent(issuer string, protocol, consentHandler, callbacks http.Handler) http.Handler {

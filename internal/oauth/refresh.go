@@ -54,6 +54,10 @@ func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
+	if !client.AllowsGrant("refresh_token") {
+		writeTokenError(w, http.StatusBadRequest, "unauthorized_client", usedBasic)
+		return
+	}
 	if refused, err := h.subjectDisabled(r.Context(), rec.Subject); err != nil {
 		writeTokenError(w, http.StatusInternalServerError, "server_error", false)
 		return
@@ -151,6 +155,7 @@ func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request) {
 	if idToken != "" {
 		body.IDToken = idToken
 	}
+	h.markClientUsed(r.Context(), client)
 	writeTokenJSON(w, http.StatusOK, body)
 }
 

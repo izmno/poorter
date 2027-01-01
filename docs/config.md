@@ -96,6 +96,27 @@ clients:
 
 `token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After` and do not resolve the client. The limiter tracks a bounded number of client addresses and evicts the oldest. Behind a reverse proxy, every client shares the proxy address and therefore shares one limit.
 
+## Dynamic client registration
+
+```yaml
+dcr:
+  enabled: false
+  redirect_uri_allowlist:
+    - https://app.example.com/callback
+  unused_expiry: 720h
+  rate_limit: 10
+```
+
+Dynamic client registration is a legacy registration method. `dcr.enabled` defaults to `false`. An operator enables dynamic client registration by setting `dcr.enabled: true`. When `dcr.enabled` is `false` or omitted, `POST /register` answers 404, no registration is stored, and metadata does not list `registration_endpoint`.
+
+`dcr.redirect_uri_allowlist` lists exact redirect URIs a registration may request. A loopback `http` URI is also accepted. Each value must pass the same URI rules as a static client redirect URI: `https`, or loopback `http`, with no fragment and no wildcard.
+
+`dcr.unused_expiry` is a Go duration in whole seconds. The default is `720h` (30 days). A registered client that has had no successful token issuance for longer than this lifetime expires. After expiry, `/authorize` shows an error page and does not redirect.
+
+`dcr.rate_limit` is the maximum number of `POST /register` requests allowed from one client IP in one minute. The default is `10`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After`. The limiter tracks a bounded number of client addresses and evicts the oldest.
+
+Registered clients are public clients. They are never pre-approved, so every sign-in shows the consent page. A cleanup removes expired registrations at least once every 24 hours.
+
 ## Client ID Metadata Documents
 
 ```yaml
