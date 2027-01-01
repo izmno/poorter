@@ -160,6 +160,78 @@ func TestRotateRefreshTokenConcurrentAtMostOnce(t *testing.T) {
 			if ok > 1 {
 				t.Fatalf("successful rotations = %d", ok)
 			}
+			listed, err := st.ListRefreshTokens(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			reuse := false
+			for _, err := range errs {
+				if err == ErrRefreshTokenReuse {
+					reuse = true
+				}
+			}
+			if reuse {
+				for _, rec := range listed {
+					if rec.RevokedAt.IsZero() {
+						t.Fatal("concurrent reuse left an active refresh token")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRotateAndRevokeRefreshGrantSerialize(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st, err := Open(context.Background(), tc.driver, tc.dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			if _, err := st.Migrate(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 30, 17, 0, 0, 0, time.UTC)
+			first := RefreshToken{
+				TokenHash:      "abababababababababababababababababababababababababababababababab",
+				GrantID:        "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+				ClientID:       "web-app",
+				Subject:        "user-1",
+				Scope:          "openid offline_access",
+				Resource:       "[]",
+				Nonce:          "n-1",
+				GrantCreatedAt: now,
+				IssuedAt:       now,
+			}
+			if err := st.InsertRefreshToken(context.Background(), first); err != nil {
+				t.Fatal(err)
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = st.RotateRefreshToken(context.Background(), first.TokenHash, first.ClientID, RefreshToken{
+					TokenHash: "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+					Scope:     first.Scope,
+				}, now.Add(time.Second), 14*24*time.Hour, 90*24*time.Hour)
+			}()
+			go func() {
+				defer wg.Done()
+				_ = st.RevokeRefreshGrant(context.Background(), first.GrantID, now.Add(time.Second))
+			}()
+			wg.Wait()
+
+			listed, err := st.ListRefreshTokens(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rec := range listed {
+				if rec.RevokedAt.IsZero() {
+					t.Fatal("grant revocation missed a refresh token")
+				}
+			}
 		})
 	}
 }

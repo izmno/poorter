@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -97,7 +98,7 @@ func (s *SQLStore) RotateRefreshToken(ctx context.Context, oldHash, clientID str
 	var previous RefreshToken
 	var outcome error
 	err := s.withRefreshTx(ctx, func(tx refreshTx) error {
-		rec, found, err := s.lookupRefreshToken(ctx, tx, oldHash, true)
+		rec, found, err := s.lookupRefreshToken(ctx, tx, oldHash, false)
 		if err != nil {
 			return err
 		}
@@ -106,10 +107,19 @@ func (s *SQLStore) RotateRefreshToken(ctx context.Context, oldHash, clientID str
 			return nil
 		}
 		previous = rec
-		if rec.ClientID != clientID {
-			outcome = ErrRefreshTokenClientMismatch
+		if err := s.lockRefreshGrantTx(ctx, tx, rec.GrantID); err != nil {
+			return err
+		}
+		locked, stillThere, lookupErr := s.lookupRefreshToken(ctx, tx, oldHash, true)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if !stillThere {
+			outcome = ErrRefreshTokenNotFound
 			return nil
 		}
+		rec = locked
+		previous = rec
 		if !rec.ConsumedAt.IsZero() {
 			if err := s.revokeRefreshGrantTx(ctx, tx, rec.GrantID, now); err != nil {
 				return err
@@ -123,6 +133,10 @@ func (s *SQLStore) RotateRefreshToken(ctx context.Context, oldHash, clientID str
 		}
 		if refreshTokenExpired(rec, now, idle, absolute) {
 			outcome = ErrRefreshTokenExpired
+			return nil
+		}
+		if rec.ClientID != clientID {
+			outcome = ErrRefreshTokenClientMismatch
 			return nil
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE poorter_refresh_tokens
@@ -155,6 +169,10 @@ func (s *SQLStore) RotateRefreshToken(ctx context.Context, oldHash, clientID str
 			}
 			if !current.RevokedAt.IsZero() {
 				outcome = ErrRefreshTokenRevoked
+				return nil
+			}
+			if current.ClientID != clientID {
+				outcome = ErrRefreshTokenClientMismatch
 				return nil
 			}
 			outcome = ErrRefreshTokenNotFound
@@ -195,8 +213,51 @@ func (s *SQLStore) RevokeRefreshGrant(ctx context.Context, grantID string, now t
 		return nil
 	}
 	return s.withRefreshTx(ctx, func(tx refreshTx) error {
+		if err := s.lockRefreshGrantTx(ctx, tx, grantID); err != nil {
+			return err
+		}
 		return s.revokeRefreshGrantTx(ctx, tx, grantID, now.UTC())
 	})
+}
+
+// RefreshGrantRevoked reports whether any refresh token of grantID is revoked.
+func (s *SQLStore) RefreshGrantRevoked(ctx context.Context, grantID string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if grantID == "" {
+		return false, nil
+	}
+	var revoked sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT revoked_at FROM poorter_refresh_tokens WHERE grant_id = ? AND revoked_at IS NOT NULL LIMIT 1`, grantID).Scan(&revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, sanitizeError(err, s.dsn)
+	}
+	return revoked.Valid && revoked.String != "", nil
+}
+
+func (s *SQLStore) lockRefreshGrantTx(ctx context.Context, tx refreshTx, grantID string) error {
+	if s.driver != DriverMySQL || grantID == "" {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT token_hash FROM poorter_refresh_tokens WHERE grant_id = ? ORDER BY token_hash FOR UPDATE`, grantID)
+	if err != nil {
+		return sanitizeError(fmt.Errorf("cannot lock refresh grant: %w", err), s.dsn)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return sanitizeError(err, s.dsn)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return sanitizeError(err, s.dsn)
+	}
+	return nil
 }
 
 func (s *SQLStore) revokeRefreshGrantTx(ctx context.Context, tx refreshTx, grantID string, now time.Time) error {
@@ -268,6 +329,7 @@ type refreshQuery interface {
 type refreshTx interface {
 	refreshQuery
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
 func (s *SQLStore) lookupRefreshToken(ctx context.Context, q refreshQuery, tokenHash string, forUpdate bool) (RefreshToken, bool, error) {
@@ -310,6 +372,17 @@ func (s *SQLStore) withRefreshTx(ctx context.Context, fn func(refreshTx) error) 
 		committed = true
 		return nil
 	}
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		last = s.runRefreshTx(ctx, fn)
+		if last == nil || !retryableRefreshTx(last) {
+			return last
+		}
+	}
+	return last
+}
+
+func (s *SQLStore) runRefreshTx(ctx context.Context, fn func(refreshTx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot start refresh token transaction: %w", err), s.dsn)
@@ -322,6 +395,14 @@ func (s *SQLStore) withRefreshTx(ctx context.Context, fn func(refreshTx) error) 
 		return sanitizeError(fmt.Errorf("cannot commit refresh token transaction: %w", err), s.dsn)
 	}
 	return nil
+}
+
+func retryableRefreshTx(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "deadlock") || strings.Contains(msg, "lock wait timeout")
 }
 
 func refreshTokenExpired(rec RefreshToken, now time.Time, idle, absolute time.Duration) bool {

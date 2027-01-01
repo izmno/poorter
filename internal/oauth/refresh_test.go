@@ -218,20 +218,36 @@ func TestREF10ConcurrentRefresh(t *testing.T) {
 			wg.Wait()
 
 			ok := 0
+			reuse := false
+			var winners []string
 			for _, rec := range results {
 				switch rec.Code {
 				case http.StatusOK:
 					ok++
+					winners = append(winners, decodeTokenBody(t, rec)["access_token"].(string))
 				case http.StatusBadRequest:
 					if decodeTokenBody(t, rec)["error"] != "invalid_grant" {
 						t.Fatalf("error = %v", decodeTokenBody(t, rec)["error"])
 					}
+					reuse = true
 				default:
 					t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 				}
 			}
 			if ok > 1 {
 				t.Fatalf("ok=%d, want at most 1", ok)
+			}
+			if reuse {
+				for _, access := range winners {
+					jti, _ := verifyAccessToken(t, env, access)["jti"].(string)
+					revoked, err := env.store.AccessTokenRevoked(context.Background(), jti)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !revoked {
+						t.Fatal("winning refresh left an active access token after reuse")
+					}
+				}
 			}
 		})
 	}
@@ -308,6 +324,109 @@ func TestRefreshConfidentialClientAuthentication(t *testing.T) {
 		"client_secret": {testAPISecret},
 	})
 	assertTokenOK(t, ok)
+}
+
+func TestUsedRefreshTokenReuseBeatsWiderScope(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	code := env.issue(t, "scope="+url.QueryEscape("openid profile offline_access"), "nonce="+testNonce)
+	first := env.post(t, publicTokenForm(code, testVerifier))
+	assertTokenOK(t, first)
+	r1 := decodeTokenBody(t, first)["refresh_token"].(string)
+	rotated := env.post(t, refreshForm(r1, testClientID, ""))
+	assertTokenOK(t, rotated)
+	r2 := decodeTokenBody(t, rotated)["refresh_token"].(string)
+	access2 := decodeTokenBody(t, rotated)["access_token"].(string)
+	jti2, _ := verifyAccessToken(t, env, access2)["jti"].(string)
+
+	replay := env.post(t, refreshForm(r1, testClientID, "openid profile email"))
+	assertTokenError(t, replay, http.StatusBadRequest, "invalid_grant")
+	assertTokenError(t, env.post(t, refreshForm(r2, testClientID, "")), http.StatusBadRequest, "invalid_grant")
+	revoked, err := env.store.AccessTokenRevoked(context.Background(), jti2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !revoked {
+		t.Fatal("used token with a wider scope did not revoke the grant")
+	}
+}
+
+func TestCurrentRefreshWrongClientAndWiderScopeDoNotConsume(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, append(publicClients(), clients.Client{
+		ID:           "other-app",
+		RedirectURIs: []string{testRedirect},
+	}))
+	code := env.issue(t, "scope="+url.QueryEscape("openid profile offline_access"), "nonce="+testNonce)
+	first := env.post(t, publicTokenForm(code, testVerifier))
+	assertTokenOK(t, first)
+	r1 := decodeTokenBody(t, first)["refresh_token"].(string)
+
+	assertTokenError(t, env.post(t, refreshForm(r1, "other-app", "")), http.StatusBadRequest, "invalid_grant")
+	assertTokenError(t, env.post(t, refreshForm(r1, testClientID, "openid profile email")), http.StatusBadRequest, "invalid_scope")
+	assertTokenOK(t, env.post(t, refreshForm(r1, testClientID, "")))
+}
+
+func TestRefreshReuseBetweenRotateAndAccessTokenStore(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	first := exchangeOffline(t, env)
+	r1 := first["refresh_token"].(string)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	env.handler.beforeStoreRefreshAccess = func() {
+		close(started)
+		<-release
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- env.post(t, refreshForm(r1, testClientID, ""))
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh did not reach the store hook")
+	}
+
+	assertTokenError(t, env.post(t, refreshForm(r1, testClientID, "")), http.StatusBadRequest, "invalid_grant")
+	close(release)
+
+	var winner *httptest.ResponseRecorder
+	select {
+	case winner = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first refresh did not finish")
+	}
+	assertTokenError(t, winner, http.StatusBadRequest, "invalid_grant")
+
+	tokens, err := env.store.ListAccessTokens(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens) == 0 {
+		t.Fatal("expected stored access tokens")
+	}
+	for _, tok := range tokens {
+		if tok.RevokedAt.IsZero() {
+			t.Fatal("refresh left an active access token after reuse")
+		}
+	}
+	listed, err := env.store.ListRefreshTokens(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range listed {
+		if rec.RevokedAt.IsZero() {
+			t.Fatal("refresh left an active refresh token after reuse")
+		}
+	}
+}
+
+func TestAuthorizationCodeRepeatedScopeStillSucceeds(t *testing.T) {
+	env := newTokenEnv(t, store.DriverSQLite, nil)
+	code := env.issue(t, "scope=openid", "nonce="+testNonce)
+	form := publicTokenForm(code, testVerifier)
+	form["scope"] = []string{"openid", "profile"}
+	assertTokenOK(t, env.post(t, form))
 }
 
 func TestRefreshErrorsOmitSecrets(t *testing.T) {

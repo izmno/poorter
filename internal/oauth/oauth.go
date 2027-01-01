@@ -76,6 +76,7 @@ type RefreshStore interface {
 	GetRefreshToken(ctx context.Context, tokenHash string) (store.RefreshToken, error)
 	RotateRefreshToken(ctx context.Context, oldHash, clientID string, next store.RefreshToken, now time.Time, idle, absolute time.Duration) (store.RefreshToken, error)
 	RevokeRefreshGrant(ctx context.Context, grantID string, now time.Time) error
+	RefreshGrantRevoked(ctx context.Context, grantID string) (bool, error)
 }
 
 // ClientResolver resolves a client and validates the redirect URI.
@@ -160,26 +161,27 @@ type Options struct {
 
 // Handler serves GET /authorize and POST /token.
 type Handler struct {
-	issuer                  string
-	audience                string
-	clients                 ClientResolver
-	codes                   CodeStore
-	tokens                  TokenStore
-	refresh                 RefreshStore
-	signer                  TokenSigner
-	signIn                  SignInFunc
-	beginSignIn             BeginSignInFunc
-	allowResource           AllowResourceFunc
-	accessTokenLifetime     time.Duration
-	refreshIdleLifetime     time.Duration
-	refreshAbsoluteLifetime time.Duration
-	onRefreshReuse          func()
-	limiter                 *ipLimiter
-	now                     func() time.Time
-	randRead                func([]byte) (int, error)
-	log                     func(msg string)
-	beforeStoreToken        func()
-	mux                     *http.ServeMux
+	issuer                   string
+	audience                 string
+	clients                  ClientResolver
+	codes                    CodeStore
+	tokens                   TokenStore
+	refresh                  RefreshStore
+	signer                   TokenSigner
+	signIn                   SignInFunc
+	beginSignIn              BeginSignInFunc
+	allowResource            AllowResourceFunc
+	accessTokenLifetime      time.Duration
+	refreshIdleLifetime      time.Duration
+	refreshAbsoluteLifetime  time.Duration
+	onRefreshReuse           func()
+	limiter                  *ipLimiter
+	now                      func() time.Time
+	randRead                 func([]byte) (int, error)
+	log                      func(msg string)
+	beforeStoreToken         func()
+	beforeStoreRefreshAccess func()
+	mux                      *http.ServeMux
 }
 
 // New returns an authorization handler for the configured issuer.

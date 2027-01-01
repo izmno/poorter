@@ -67,12 +67,11 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
 	}
-	if duplicatedTokenParam(r.PostForm) {
+	grantType, hasGrant := formValue(r.PostForm, "grant_type")
+	if duplicatedTokenParam(r.PostForm, grantType) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
 	}
-
-	grantType, hasGrant := formValue(r.PostForm, "grant_type")
 	if !hasGrant || grantType == "" {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
@@ -345,9 +344,7 @@ func (h *Handler) revokeIssuedTokens(r *http.Request, codeHash string, now time.
 		}
 	}
 	if h.refresh != nil {
-		if err := h.refresh.RevokeRefreshGrant(ctx, codeHash, now); err != nil {
-			h.log("refresh grant revocation failed")
-		}
+		h.revokeRefreshGrant(ctx, codeHash, now)
 	}
 }
 
@@ -395,10 +392,12 @@ func pkceUnreserved(c byte) bool {
 		c == '-' || c == '.' || c == '_' || c == '~'
 }
 
-func duplicatedTokenParam(form map[string][]string) bool {
-	for _, key := range []string{
-		"grant_type", "code", "redirect_uri", "client_id", "client_secret", "code_verifier", "refresh_token", "scope",
-	} {
+func duplicatedTokenParam(form map[string][]string, grantType string) bool {
+	keys := []string{"grant_type", "code", "redirect_uri", "client_id", "client_secret", "code_verifier"}
+	if grantType == "refresh_token" {
+		keys = append(keys, "refresh_token", "scope")
+	}
+	for _, key := range keys {
 		if len(form[key]) > 1 {
 			return true
 		}
