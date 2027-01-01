@@ -73,6 +73,16 @@ type TokenStore interface {
 	AccessTokenRevoked(ctx context.Context, jti string) (bool, error)
 }
 
+// UserLookup reports whether a stored user is active.
+type UserLookup interface {
+	UserActive(ctx context.Context, id string) (active bool, found bool, err error)
+}
+
+// TokenIssueGuard re-checks user state and grant revocation after tokens are stored.
+type TokenIssueGuard interface {
+	ConfirmTokenIssue(ctx context.Context, subject, codeHash string, now time.Time) error
+}
+
 // RefreshStore persists hashed refresh tokens and rotates them atomically.
 type RefreshStore interface {
 	InsertRefreshToken(ctx context.Context, rec store.RefreshToken) error
@@ -152,6 +162,8 @@ type Options struct {
 	Clients                 ClientResolver
 	Codes                   CodeStore
 	Tokens                  TokenStore
+	Users                   UserLookup
+	IssueGuard              TokenIssueGuard
 	Keys                    PublishedKeyStore
 	Signer                  TokenSigner
 	SignIn                  SignInFunc
@@ -177,6 +189,8 @@ type Handler struct {
 	codes                    CodeStore
 	tokens                   TokenStore
 	refresh                  RefreshStore
+	users                    UserLookup
+	issueGuard               TokenIssueGuard
 	keys                     PublishedKeyStore
 	signer                   TokenSigner
 	signIn                   SignInFunc
@@ -243,6 +257,8 @@ func New(opts Options) *Handler {
 		codes:                   opts.Codes,
 		tokens:                  opts.Tokens,
 		refresh:                 opts.Refresh,
+		users:                   opts.Users,
+		issueGuard:              opts.IssueGuard,
 		keys:                    opts.Keys,
 		signer:                  opts.Signer,
 		signIn:                  opts.SignIn,

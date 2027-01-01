@@ -17,7 +17,18 @@ connectors:
       - email
 ```
 
-Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. `sub` is the recommended subject claim. When `subject_claim` is `email`, the upstream ID token must contain `email_verified=true`. The stored authorization-code subject is a fixed-length opaque value derived from the connector, issuer, and upstream subject. The client secret is read from the named environment variable and is never written in the config file.
+Each connector needs `name`, `type`, `issuer`, `client_id`, `client_secret_env`, and `scopes`. The only supported type is `oidc`. Optional claim names are `subject_claim`, `email_claim`, and `name_claim`; they default to `sub`, `email`, and `name`. `sub` is the recommended subject claim. When `subject_claim` is `email`, the upstream ID token must contain `email_verified=true`. Optional `trust_email` defaults to false. When it is true and the upstream asserts a verified email, an unknown identity may be linked to the single active user with that email only if that stored email was set by the operator or previously recorded from a `trust_email` connector. An email stored from an untrusted connector is not used for linking. The client secret is read from the named environment variable and is never written in the config file.
+
+## Sign-up
+
+```yaml
+signup:
+  policy: invite
+```
+
+`signup.policy` is `invite`, `allowed_emails`, `allowed_domains`, or `open`. When it is omitted, the policy is `invite`. An unknown identity is admitted only when the policy allows it. `invite` requires a verified email and either an unused invite or an operator-created user with that email. `allowed_emails` and `allowed_domains` require a verified email on the configured list. Domain matching compares only the part after the last `@`, case-insensitively, and requires equality with the listed domain. `open` admits an unknown identity. A refused sign-up redirects to the client's validated redirect URI with `error=access_denied` and stores no authorization code.
+
+`poorter user create --email`, `poorter user invite --email`, and `poorter user disable --id` or `--email` create a user, create an invite, and disable a user. Inviting the same email twice keeps one invite.
 
 Until a consent screen is implemented, Poorter issues an authorization code only for an operator-listed static client. Any other client, including a CIMD client, is redirected to its validated redirect URI with `error=consent_required`. That decision lives in `oauth.ConsentAllows`, which a later consent screen replaces.
 

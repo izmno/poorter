@@ -515,6 +515,8 @@ func newTokenEnvAt(t *testing.T, driver string, list []clients.Client, now func(
 		Clients:             resolver,
 		Codes:               st,
 		Tokens:              st,
+		Users:               st,
+		IssueGuard:          st,
 		Refresh:             st,
 		Keys:                st,
 		Signer:              keys.NewSigner(st, master),

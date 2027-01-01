@@ -53,6 +53,7 @@ type fakeUpstream struct {
 	issRequired   bool
 	multiAud      bool
 	tokenAzp      string
+	email         string
 	emailVerified any
 	authTime      any
 	codes         map[string]issuedCode
@@ -178,16 +179,21 @@ func (u *fakeUpstream) serveToken(w http.ResponseWriter, r *http.Request) {
 	azp := u.tokenAzp
 	emailVerified := u.emailVerified
 	authTime := u.authTime
+	email := u.email
+	subject := u.subject
 	u.mu.Unlock()
+	if email == "" {
+		email = "user@example.com"
+	}
 
 	claims := map[string]any{
 		"iss":   iss,
-		"sub":   u.subject,
+		"sub":   subject,
 		"aud":   aud,
 		"exp":   exp.Unix(),
 		"iat":   now.Unix(),
 		"nonce": nonce,
-		"email": "user@example.com",
+		"email": email,
 		"name":  "Example User",
 	}
 	if multiAud {
@@ -230,6 +236,14 @@ func (u *fakeUpstream) issueCode(challenge, nonce string) string {
 func (u *fakeUpstream) setDiscoveryIssuer(iss string) {
 	u.mu.Lock()
 	u.discoveryIss = iss
+	u.mu.Unlock()
+}
+
+func (u *fakeUpstream) setIdentity(subject, email string, verified any) {
+	u.mu.Lock()
+	u.subject = subject
+	u.email = email
+	u.emailVerified = verified
 	u.mu.Unlock()
 }
 

@@ -7,10 +7,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"io"
 	"log"
@@ -48,12 +47,17 @@ var errorPageTemplate = template.Must(template.New("error").Parse(`<!DOCTYPE htm
 </html>
 `))
 
-// Identity is a verified upstream identity.
+// Identity is a verified upstream identity. Email, EmailVerified and
+// DisplayName are copied from the verified token for sign-up and linking.
+// The raw claims map stays in memory and is not persisted.
 type Identity struct {
-	Issuer   string
-	Subject  string
-	AuthTime time.Time
-	Claims   map[string]any
+	Issuer        string
+	Subject       string
+	AuthTime      time.Time
+	Email         string
+	EmailVerified bool
+	DisplayName   string
+	Claims        map[string]any
 }
 
 // Connector starts upstream sign-in and finishes it with a verified identity.
@@ -63,26 +67,6 @@ type Connector interface {
 	CallbackIssRequired(ctx context.Context) (bool, error)
 	Start(ctx context.Context, pending oauth.PendingAuthorization) (StartResult, error)
 	Finish(ctx context.Context, rec store.UpstreamState, code string) (Identity, error)
-}
-
-// BoundSubject returns the authorization-code subject for an upstream
-// identity. The value is a fixed-length opaque hash of the connector,
-// issuer, and upstream subject so the same claim from two providers
-// cannot collide and the stored subject stays within the column limit.
-func BoundSubject(connector, issuer, subject string) string {
-	sum := sha256.Sum256(lengthPrefixed(connector, issuer, subject))
-	return "u1." + base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
-func lengthPrefixed(parts ...string) []byte {
-	var buf []byte
-	for _, part := range parts {
-		var n [4]byte
-		binary.BigEndian.PutUint32(n[:], uint32(len(part)))
-		buf = append(buf, n[:]...)
-		buf = append(buf, part...)
-	}
-	return buf
 }
 
 // StartResult is the upstream redirect produced when sign-in starts.
@@ -125,27 +109,42 @@ type Config struct {
 	SubjectClaim string
 	EmailClaim   string
 	NameClaim    string
+	TrustEmail   bool
+}
+
+// AccountResolver maps a verified upstream identity to a Poorter user.
+type AccountResolver interface {
+	ResolveSignIn(ctx context.Context, req store.SignInRequest) (store.User, error)
 }
 
 // Options configures the callback handler and oidc connectors.
 type Options struct {
-	Issuer     string
-	Connectors []Config
-	States     StateStore
-	Fetch      Fetcher
-	Now        func() time.Time
-	Log        *log.Logger
+	Issuer         string
+	Connectors     []Config
+	States         StateStore
+	Accounts       AccountResolver
+	SignupPolicy   string
+	AllowedEmails  []string
+	AllowedDomains []string
+	Fetch          Fetcher
+	Now            func() time.Time
+	Log            *log.Logger
 }
 
 // Handler serves /callback/{connector} and starts sign-in for /authorize.
 type Handler struct {
-	issuer     string
-	connectors map[string]Connector
-	order      []string
-	states     StateStore
-	completer  Completer
-	now        func() time.Time
-	log        *log.Logger
+	issuer         string
+	connectors     map[string]Connector
+	order          []string
+	states         StateStore
+	accounts       AccountResolver
+	signupPolicy   string
+	allowedEmails  []string
+	allowedDomains []string
+	trustEmail     map[string]bool
+	completer      Completer
+	now            func() time.Time
+	log            *log.Logger
 }
 
 // New builds oidc connectors from config.
@@ -163,11 +162,16 @@ func New(opts Options) (*Handler, error) {
 		logger = log.New(io.Discard, "", 0)
 	}
 	h := &Handler{
-		issuer:     strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
-		connectors: map[string]Connector{},
-		states:     opts.States,
-		now:        now,
-		log:        logger,
+		issuer:         strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
+		connectors:     map[string]Connector{},
+		states:         opts.States,
+		accounts:       opts.Accounts,
+		signupPolicy:   opts.SignupPolicy,
+		allowedEmails:  append([]string(nil), opts.AllowedEmails...),
+		allowedDomains: append([]string(nil), opts.AllowedDomains...),
+		trustEmail:     map[string]bool{},
+		now:            now,
+		log:            logger,
 	}
 	for _, cfg := range opts.Connectors {
 		if cfg.Type != "" && cfg.Type != "oidc" {
@@ -181,6 +185,7 @@ func New(opts Options) (*Handler, error) {
 			return nil, errDuplicateName
 		}
 		h.connectors[conn.Name()] = conn
+		h.trustEmail[conn.Name()] = cfg.TrustEmail
 		h.order = append(h.order, conn.Name())
 	}
 	return h, nil
@@ -334,11 +339,38 @@ func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Con
 		return
 	}
 	clearCookie(w)
+	if h.accounts == nil {
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	user, err := h.accounts.ResolveSignIn(r.Context(), store.SignInRequest{
+		Connector:      conn.Name(),
+		Issuer:         identity.Issuer,
+		Subject:        identity.Subject,
+		Email:          identity.Email,
+		EmailVerified:  identity.EmailVerified,
+		DisplayName:    identity.DisplayName,
+		IdentityType:   "oidc",
+		TrustEmail:     h.trustEmail[conn.Name()],
+		Policy:         h.signupPolicy,
+		AllowedEmails:  h.allowedEmails,
+		AllowedDomains: h.allowedDomains,
+		Now:            h.now(),
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrSignUpDenied) || errors.Is(err, store.ErrUserDisabled) {
+			h.completer.RedirectAuthorizationError(w, pending, "access_denied", "sign-up is not allowed")
+			return
+		}
+		h.log.Printf("sign-in account resolution failed")
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
 	authTime := identity.AuthTime
 	if authTime.IsZero() {
 		authTime = h.now()
 	}
-	h.completer.CompleteAuthorization(w, r, pending, BoundSubject(conn.Name(), identity.Issuer, identity.Subject), authTime)
+	h.completer.CompleteAuthorization(w, r, pending, user.ID, authTime)
 }
 
 func (h *Handler) checkCallbackIss(ctx context.Context, conn Connector, iss string, hasIss bool) error {

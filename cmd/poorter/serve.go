@@ -127,6 +127,22 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 	}
 }
 
+type userProfiles struct {
+	db *store.SQLStore
+}
+
+func (u userProfiles) LookupUser(ctx context.Context, sub string) (oidc.UserProfile, error) {
+	claims, err := u.db.LookupUserClaims(ctx, sub)
+	if err != nil {
+		return oidc.UserProfile{}, err
+	}
+	return oidc.UserProfile{
+		Name:          claims.Name,
+		Email:         claims.Email,
+		EmailVerified: claims.EmailVerified,
+	}, nil
+}
+
 func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, error) {
 	oidcHandler := oidc.New(oidc.Options{
 		Issuer:           cfg.Issuer,
@@ -134,6 +150,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		AllowedAudiences: cfg.AllowedResources,
 		Keys:             db,
 		Tokens:           db,
+		Users:            userProfiles{db: db},
 		CORSOrigins:      cfg.CORS.AllowedOrigins,
 	})
 	masterKey, err := keys.ParseMasterKey(cfg.Keys.MasterKey)
@@ -148,6 +165,8 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Clients:                 cfg.Resolver,
 		Codes:                   db,
 		Tokens:                  db,
+		Users:                   db,
+		IssueGuard:              db,
 		Keys:                    db,
 		Signer:                  keys.NewSigner(db, masterKey),
 		AccessTokenLifetime:     cfg.AccessTokenLifetime,
@@ -171,12 +190,17 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 				SubjectClaim: item.SubjectClaim,
 				EmailClaim:   item.EmailClaim,
 				NameClaim:    item.NameClaim,
+				TrustEmail:   item.TrustEmail,
 			})
 		}
 		built, err := connectors.New(connectors.Options{
-			Issuer:     cfg.Issuer,
-			Connectors: list,
-			States:     db,
+			Issuer:         cfg.Issuer,
+			Connectors:     list,
+			States:         db,
+			Accounts:       db,
+			SignupPolicy:   cfg.Signup.Policy,
+			AllowedEmails:  cfg.Signup.AllowedEmails,
+			AllowedDomains: cfg.Signup.AllowedDomains,
 		})
 		if err != nil {
 			return nil, err
