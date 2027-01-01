@@ -107,6 +107,10 @@ type ClientResolver interface {
 	Resolve(ctx context.Context, clientID string) (clients.Client, error)
 }
 
+type clientUseMarker interface {
+	MarkUsed(ctx context.Context, clientID string)
+}
+
 // PublishedKeyStore loads the public signing keys used to verify access tokens.
 type PublishedKeyStore interface {
 	ListPublishedKeyRecords(ctx context.Context) ([]store.PublishedKeyRecord, error)

@@ -48,22 +48,26 @@ func sprintf(format string, args ...any) string {
 	return clientErrorf(format, args...).Error()
 }
 
-// Resolver looks up static clients and CIMD clients.
+// Resolver looks up static clients, CIMD clients and registered clients.
 type Resolver struct {
-	static *Registry
-	policy Policy
-	fetch  Fetcher
-	cache  *documentCache
-	clock  Clock
+	static     *Registry
+	policy     Policy
+	fetch      Fetcher
+	cache      *documentCache
+	clock      Clock
+	registered RegisteredStore
+	dcr        DCRPolicy
 }
 
-// ResolverOptions configures CIMD resolution.
+// ResolverOptions configures CIMD and DCR resolution.
 type ResolverOptions struct {
-	Static  *Registry
-	Policy  Policy
-	Fetcher Fetcher
-	Clock   Clock
-	Cache   int
+	Static     *Registry
+	Policy     Policy
+	Fetcher    Fetcher
+	Clock      Clock
+	Cache      int
+	Registered RegisteredStore
+	DCR        DCRPolicy
 }
 
 // NewResolver validates policy and returns a client resolver.
@@ -81,11 +85,13 @@ func NewResolver(opts ResolverOptions) (*Resolver, error) {
 		clock = systemClock{}
 	}
 	return &Resolver{
-		static: opts.Static,
-		policy: policy,
-		fetch:  fetcher,
-		cache:  newDocumentCache(opts.Cache),
-		clock:  clock,
+		static:     opts.Static,
+		policy:     policy,
+		fetch:      fetcher,
+		cache:      newDocumentCache(opts.Cache),
+		clock:      clock,
+		registered: opts.Registered,
+		dcr:        NormalizeDCRPolicy(opts.DCR),
 	}, nil
 }
 
@@ -96,14 +102,12 @@ func (r *Resolver) Resolve(ctx context.Context, clientID string) (Client, error)
 		return Client{}, resolveErrorf(true, "invalid_client")
 	}
 	if !IsCIMDClientID(clientID) {
-		if r.static == nil {
-			return Client{}, resolveErrorf(true, "invalid_client")
+		if r.static != nil {
+			if c, ok := r.static.Lookup(clientID); ok {
+				return c, nil
+			}
 		}
-		c, ok := r.static.Lookup(clientID)
-		if !ok {
-			return Client{}, resolveErrorf(true, "invalid_client")
-		}
-		return c, nil
+		return r.resolveRegistered(ctx, clientID)
 	}
 	return r.resolveCIMD(ctx, clientID)
 }

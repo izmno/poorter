@@ -151,6 +151,7 @@ func (h *Handler) serveRefresh(w http.ResponseWriter, r *http.Request) {
 	if idToken != "" {
 		body.IDToken = idToken
 	}
+	h.markClientUsed(r.Context(), client)
 	writeTokenJSON(w, http.StatusOK, body)
 }
 

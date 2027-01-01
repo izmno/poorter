@@ -108,6 +108,8 @@ type Config struct {
 	Clients                    []Client
 	Registry                   *clients.Registry
 	CIMD                       clients.Policy
+	DCR                        clients.DCRPolicy
+	DCRUnusedExpiryRaw         string
 	Resolver                   *clients.Resolver
 	Connectors                 []Connector
 	Signup                     Signup
@@ -184,6 +186,13 @@ var corsFields = map[string]fieldSpec{
 	"allowed_origins": {kind: kindStringList},
 }
 
+var dcrFields = map[string]fieldSpec{
+	"enabled":                {kind: kindBool},
+	"redirect_uri_allowlist": {kind: kindStringList},
+	"unused_expiry":          {kind: kindString},
+	"rate_limit":             {kind: kindInt},
+}
+
 var rootFields = map[string]fieldSpec{
 	"issuer":                          {kind: kindHTTPSURL, required: true},
 	"listen":                          {kind: kindString},
@@ -201,6 +210,7 @@ var rootFields = map[string]fieldSpec{
 	"store":                           {kind: kindMap, fields: storeFields},
 	"keys":                            {kind: kindMap, required: true, fields: keysFields},
 	"cimd":                            {kind: kindMap, fields: cimdFields},
+	"dcr":                             {kind: kindMap, fields: dcrFields},
 	"cors":                            {kind: kindMap, fields: corsFields},
 }
 
@@ -281,6 +291,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 	if err := validateAllowedResources(path, cfg); err != nil {
 		return nil, err
 	}
+	if err := validateDCR(path, cfg); err != nil {
+		return nil, err
+	}
 	if err := resolveSecrets(path, cfg, lookup); err != nil {
 		return nil, err
 	}
@@ -296,12 +309,14 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 	resolver, err := clients.NewResolver(clients.ResolverOptions{
 		Static: reg,
 		Policy: cfg.CIMD,
+		DCR:    cfg.DCR,
 	})
 	if err != nil {
 		return nil, configErrorf(path, "%s", err.Error())
 	}
 	cfg.Resolver = resolver
 	cfg.CIMD = clients.NormalizePolicy(cfg.CIMD)
+	cfg.DCR = clients.NormalizeDCRPolicy(cfg.DCR)
 	return cfg, nil
 }
 
@@ -741,6 +756,23 @@ func buildConfig(values map[string]any) *Config {
 			cfg.CIMD.Patterns = v
 		}
 	}
+	if m, ok := values["dcr"].(map[string]any); ok {
+		if v, ok := m["enabled"].(bool); ok {
+			cfg.DCR.Enabled = v
+			cfg.DCR.EnabledSet = true
+		}
+		if v, ok := m["redirect_uri_allowlist"].([]string); ok {
+			cfg.DCR.RedirectURIAllowlist = v
+		}
+		if v, ok := m["unused_expiry"].(string); ok {
+			cfg.DCRUnusedExpiryRaw = v
+			cfg.DCR.UnusedExpirySet = true
+		}
+		if v, ok := m["rate_limit"].(int); ok {
+			cfg.DCR.RateLimit = v
+			cfg.DCR.RateLimitSet = true
+		}
+	}
 	if m, ok := values["cors"].(map[string]any); ok {
 		if v, ok := m["allowed_origins"].([]string); ok {
 			cfg.CORS.AllowedOrigins = v
@@ -855,6 +887,21 @@ func validateTokenSettings(file string, cfg *Config) error {
 	}
 	cfg.SessionIdleLifetime = sessionIdle
 	cfg.SessionAbsoluteLifetime = sessionAbsolute
+	return nil
+}
+
+func validateDCR(file string, cfg *Config) error {
+	if cfg.DCR.UnusedExpirySet {
+		lifetime, err := parseRefreshLifetime(cfg.DCRUnusedExpiryRaw, 0)
+		if err != nil {
+			return configErrorf(file, "invalid value for key %q", "dcr.unused_expiry")
+		}
+		cfg.DCR.UnusedExpiry = lifetime
+	}
+	if err := clients.ValidateDCRPolicy(cfg.DCR); err != nil {
+		return configErrorf(file, "%s", err.Error())
+	}
+	cfg.DCR = clients.NormalizeDCRPolicy(cfg.DCR)
 	return nil
 }
 

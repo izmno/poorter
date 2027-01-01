@@ -255,7 +255,19 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusBadRequest, "invalid_grant", false)
 		return
 	}
+	h.markClientUsed(r.Context(), client)
 	writeTokenJSON(w, http.StatusOK, body)
+}
+
+func (h *Handler) markClientUsed(ctx context.Context, client clients.Client) {
+	if !client.Registered || h.clients == nil {
+		return
+	}
+	marker, ok := h.clients.(clientUseMarker)
+	if !ok {
+		return
+	}
+	marker.MarkUsed(ctx, client.ID)
 }
 
 func (h *Handler) issuedGrantRefused(r *http.Request, subject, codeHash string, now time.Time) (bool, error) {

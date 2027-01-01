@@ -1,5 +1,5 @@
-// Package clients resolves static clients and Client ID Metadata Documents,
-// and matches redirect URIs.
+// Package clients resolves static clients, Client ID Metadata Documents and
+// dynamically registered clients, and matches redirect URIs.
 package clients
 
 import (
@@ -27,6 +27,7 @@ type Client struct {
 	ResponseTypes          []string
 	PostLogoutRedirectURIs []string
 	CIMD                   bool
+	Registered             bool
 }
 
 // Registry is the set of static clients fixed at startup.
