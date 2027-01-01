@@ -134,11 +134,17 @@ func (c *oidcConnector) Finish(ctx context.Context, rec store.UpstreamState, cod
 	if err != nil {
 		return Identity{}, err
 	}
+	email, _ := claimString(claims, c.cfg.EmailClaim)
+	name, _ := claimString(claims, c.cfg.NameClaim)
+	verified, _ := claims["email_verified"].(bool)
 	return Identity{
-		Issuer:   c.cfg.Issuer,
-		Subject:  subject,
-		AuthTime: authTimeFromClaims(claims, c.now()),
-		Claims:   claims,
+		Issuer:        c.cfg.Issuer,
+		Subject:       subject,
+		AuthTime:      authTimeFromClaims(claims, c.now()),
+		Email:         email,
+		EmailVerified: verified,
+		DisplayName:   name,
+		Claims:        claims,
 	}, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/keys"
 	"github.com/izmno/poorter/internal/oidc"
+	"github.com/izmno/poorter/internal/policy"
 	"gopkg.in/yaml.v3"
 )
 
@@ -57,6 +58,14 @@ type Connector struct {
 	SubjectClaim    string
 	EmailClaim      string
 	NameClaim       string
+	TrustEmail      bool
+}
+
+// Signup is the configured sign-up policy.
+type Signup struct {
+	Policy         string
+	AllowedEmails  []string
+	AllowedDomains []string
 }
 
 type Store struct {
@@ -91,6 +100,7 @@ type Config struct {
 	CIMD                   clients.Policy
 	Resolver               *clients.Resolver
 	Connectors             []Connector
+	Signup                 Signup
 	Store                  Store
 	Keys                   Keys
 	CORS                   CORS
@@ -129,6 +139,13 @@ var connectorFields = map[string]fieldSpec{
 	"subject_claim":     {kind: kindString},
 	"email_claim":       {kind: kindString},
 	"name_claim":        {kind: kindString},
+	"trust_email":       {kind: kindBool},
+}
+
+var signupFields = map[string]fieldSpec{
+	"policy":          {kind: kindEnum, enum: []string{"invite", "allowed_emails", "allowed_domains", "open"}},
+	"allowed_emails":  {kind: kindStringList},
+	"allowed_domains": {kind: kindStringList},
 }
 
 var storeFields = map[string]fieldSpec{
@@ -164,6 +181,7 @@ var rootFields = map[string]fieldSpec{
 	"token_rate_limit":      {kind: kindInt},
 	"clients":               {kind: kindMapList, fields: clientFields},
 	"connectors":            {kind: kindMapList, fields: connectorFields},
+	"signup":                {kind: kindMap, fields: signupFields},
 	"store":                 {kind: kindMap, fields: storeFields},
 	"keys":                  {kind: kindMap, required: true, fields: keysFields},
 	"cimd":                  {kind: kindMap, fields: cimdFields},
@@ -233,6 +251,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 		return nil, err
 	}
 	if err := validateConnectors(path, cfg); err != nil {
+		return nil, err
+	}
+	if err := validateSignup(path, cfg); err != nil {
 		return nil, err
 	}
 	if err := validateCORS(path, cfg); err != nil {
@@ -637,6 +658,9 @@ func buildConfig(values map[string]any) *Config {
 			if v, ok := item["name_claim"].(string); ok {
 				c.NameClaim = v
 			}
+			if v, ok := item["trust_email"].(bool); ok {
+				c.TrustEmail = v
+			}
 			cfg.Connectors = append(cfg.Connectors, c)
 		}
 	}
@@ -685,7 +709,31 @@ func buildConfig(values map[string]any) *Config {
 			cfg.CORS.AllowedOrigins = v
 		}
 	}
+	if m, ok := values["signup"].(map[string]any); ok {
+		if v, ok := m["policy"].(string); ok {
+			cfg.Signup.Policy = v
+		}
+		if v, ok := m["allowed_emails"].([]string); ok {
+			cfg.Signup.AllowedEmails = v
+		}
+		if v, ok := m["allowed_domains"].([]string); ok {
+			cfg.Signup.AllowedDomains = v
+		}
+	}
 	return cfg
+}
+
+func validateSignup(file string, cfg *Config) error {
+	normalized, err := policy.NormalizeSignup(policy.Signup{
+		Policy:         cfg.Signup.Policy,
+		AllowedEmails:  cfg.Signup.AllowedEmails,
+		AllowedDomains: cfg.Signup.AllowedDomains,
+	})
+	if err != nil {
+		return configErrorf(file, "%s", err.Error())
+	}
+	cfg.Signup.Policy = normalized.Policy
+	return nil
 }
 
 func validateCORS(file string, cfg *Config) error {

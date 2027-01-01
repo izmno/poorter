@@ -143,6 +143,8 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Clients:             cfg.Resolver,
 		Codes:               db,
 		Tokens:              db,
+		Refresh:             db,
+		Users:               db,
 		Signer:              keys.NewSigner(db, masterKey),
 		AccessTokenLifetime: cfg.AccessTokenLifetime,
 		TokenRateLimit:      cfg.TokenRateLimit,
@@ -161,12 +163,17 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 				SubjectClaim: item.SubjectClaim,
 				EmailClaim:   item.EmailClaim,
 				NameClaim:    item.NameClaim,
+				TrustEmail:   item.TrustEmail,
 			})
 		}
 		built, err := connectors.New(connectors.Options{
-			Issuer:     cfg.Issuer,
-			Connectors: list,
-			States:     db,
+			Issuer:         cfg.Issuer,
+			Connectors:     list,
+			States:         db,
+			Accounts:       db,
+			SignupPolicy:   cfg.Signup.Policy,
+			AllowedEmails:  cfg.Signup.AllowedEmails,
+			AllowedDomains: cfg.Signup.AllowedDomains,
 		})
 		if err != nil {
 			return nil, err
@@ -190,7 +197,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore) (http.Handler, error) {
 		Kind:        oidc.Token,
 		Path:        "/token",
 		Handler:     oauthHandler,
-		GrantTypes:  []string{"authorization_code"},
+		GrantTypes:  []string{"authorization_code", "refresh_token"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
 	}); err != nil {
 		return nil, err

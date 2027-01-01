@@ -33,6 +33,8 @@ func run(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 		return runKeys(args[1:], stdout, stderr, lookup)
 	case "serve":
 		return runServe(args[1:], stdout, stderr, lookup)
+	case "user":
+		return runUser(args[1:], stdout, stderr, lookup)
 	default:
 		printCommands(stderr)
 		return 1

@@ -75,10 +75,12 @@ func startEnv(t *testing.T, driver string) *testEnv {
 			ClientSecret: up.clientSecret,
 			Scopes:       []string{"openid", "profile", "email"},
 		}},
-		States: st,
-		Fetch:  fetcher,
-		Now:    clock.Now,
-		Log:    log.New(logs, "", 0),
+		States:       st,
+		Accounts:     st,
+		SignupPolicy: "open",
+		Fetch:        fetcher,
+		Now:          clock.Now,
+		Log:          log.New(logs, "", 0),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -210,9 +212,18 @@ func TestCONN04And05CallbackCompletesWithCode(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantSubject := BoundSubject("corp", env.up.issuer, "u-123")
-			if len(stored) != 1 || stored[0].Subject != wantSubject {
-				t.Fatalf("stored = %+v, want subject %q", stored, wantSubject)
+			if len(stored) != 1 {
+				t.Fatalf("stored = %+v", stored)
+			}
+			if _, err := env.store.GetUser(context.Background(), stored[0].Subject); err != nil {
+				t.Fatalf("code subject %q is not a user id: %v", stored[0].Subject, err)
+			}
+			ident, err := env.store.LookupIdentity(context.Background(), "corp", env.up.issuer, "u-123")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ident.UserID != stored[0].Subject {
+				t.Fatalf("identity user = %q, code subject = %q", ident.UserID, stored[0].Subject)
 			}
 		})
 	}
@@ -287,29 +298,6 @@ func TestConnectorSignInUsesCallbackTimeWithoutAuthTime(t *testing.T) {
 	}
 	if stored[0].AuthTime.IsZero() {
 		t.Fatal("auth_time was empty and would fall back to code issuance")
-	}
-}
-
-func TestBoundSubjectStableAndDistinct(t *testing.T) {
-	first := BoundSubject("corp", "https://idp.example.com", "u-123")
-	again := BoundSubject("corp", "https://idp.example.com", "u-123")
-	if first != again {
-		t.Fatal("the same upstream identity produced different stored subjects")
-	}
-	if strings.Contains(first, "\n") {
-		t.Fatal("stored subject contained a newline")
-	}
-	if len(first) > 255 {
-		t.Fatalf("stored subject length = %d, want at most 255", len(first))
-	}
-	if BoundSubject("other", "https://idp.example.com", "u-123") == first {
-		t.Fatal("different connectors produced the same stored subject")
-	}
-	if BoundSubject("corp", "https://other.example.com", "u-123") == first {
-		t.Fatal("different issuers produced the same stored subject")
-	}
-	if BoundSubject("corp", "https://idp.example.com", "u-999") == first {
-		t.Fatal("different upstream subjects produced the same stored subject")
 	}
 }
 

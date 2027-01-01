@@ -68,6 +68,18 @@ type TokenStore interface {
 	AccessTokenRevoked(ctx context.Context, jti string) (bool, error)
 }
 
+// RefreshStore persists hashed refresh tokens.
+type RefreshStore interface {
+	InsertRefreshToken(ctx context.Context, rec store.RefreshToken) error
+	GetRefreshToken(ctx context.Context, tokenHash string) (store.RefreshToken, error)
+	RevokeRefreshToken(ctx context.Context, tokenHash string, now time.Time) error
+}
+
+// UserLookup reports whether a stored user is active.
+type UserLookup interface {
+	UserActive(ctx context.Context, id string) (active bool, found bool, err error)
+}
+
 // ClientResolver resolves a client and validates the redirect URI.
 type ClientResolver interface {
 	Authorize(ctx context.Context, clientID, redirectURI string) clients.AuthorizeResult
@@ -133,6 +145,8 @@ type Options struct {
 	Clients             ClientResolver
 	Codes               CodeStore
 	Tokens              TokenStore
+	Refresh             RefreshStore
+	Users               UserLookup
 	Signer              TokenSigner
 	SignIn              SignInFunc
 	BeginSignIn         BeginSignInFunc
@@ -151,6 +165,8 @@ type Handler struct {
 	clients             ClientResolver
 	codes               CodeStore
 	tokens              TokenStore
+	refresh             RefreshStore
+	users               UserLookup
 	signer              TokenSigner
 	signIn              SignInFunc
 	beginSignIn         BeginSignInFunc
@@ -197,6 +213,8 @@ func New(opts Options) *Handler {
 		clients:             opts.Clients,
 		codes:               opts.Codes,
 		tokens:              opts.Tokens,
+		refresh:             opts.Refresh,
+		users:               opts.Users,
 		signer:              opts.Signer,
 		signIn:              opts.SignIn,
 		beginSignIn:         opts.BeginSignIn,
