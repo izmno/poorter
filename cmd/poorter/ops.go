@@ -19,6 +19,7 @@ const (
 	readyPath   = "/readyz"
 	metricsPath = "/metrics"
 	tokenPath   = "/token"
+	revokePath  = "/revoke"
 
 	healthBody    = "ok"
 	readyBody     = "ok"
@@ -196,7 +197,7 @@ func (h *opsHandler) serveProtocol(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if r.URL.Path != tokenPath {
+	if r.URL.Path != tokenPath && r.URL.Path != revokePath {
 		h.protocol.ServeHTTP(w, r)
 		return
 	}

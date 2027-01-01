@@ -1,5 +1,5 @@
-// Package oauth serves the authorization and token endpoints, issues
-// single-use PKCE authorization codes, and rotates hashed refresh tokens.
+// Package oauth serves the authorization, token, and revocation endpoints,
+// issues single-use PKCE authorization codes, and rotates hashed refresh tokens.
 package oauth
 
 import (
@@ -25,6 +25,7 @@ import (
 const (
 	authorizePath                  = "/authorize"
 	tokenPath                      = "/token"
+	revokePath                     = "/revoke"
 	codeLifetime                   = 60 * time.Second
 	defaultAccessTokenLifetime     = 10 * time.Minute
 	defaultRefreshIdleLifetime     = 14 * 24 * time.Hour
@@ -159,7 +160,7 @@ type Options struct {
 	Refresh                 RefreshStore
 }
 
-// Handler serves GET /authorize and POST /token.
+// Handler serves GET /authorize, POST /token, and POST /revoke.
 type Handler struct {
 	issuer                   string
 	audience                 string
@@ -242,14 +243,16 @@ func New(opts Options) *Handler {
 	}
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
 	h.mux.HandleFunc(tokenPath, h.serveToken)
+	h.mux.HandleFunc(revokePath, h.serveRevoke)
 	if prefix := issuerPath(h.issuer); prefix != "" {
 		h.mux.HandleFunc(prefix+authorizePath, h.serveAuthorize)
 		h.mux.HandleFunc(prefix+tokenPath, h.serveToken)
+		h.mux.HandleFunc(prefix+revokePath, h.serveRevoke)
 	}
 	return h
 }
 
-// ServeHTTP writes an authorization response, a token response, or an error.
+// ServeHTTP writes an authorization, token, or revocation response, or an error.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isAuthorizePath(r.URL.Path) && r.Method != http.MethodGet {
 		setAuthorizeHeaders(w)
@@ -258,6 +261,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.isTokenPath(r.URL.Path) && r.Method != http.MethodPost {
+		setTokenHeaders(w)
+		w.Header().Set("Allow", http.MethodPost)
+		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
+		return
+	}
+	if h.isRevokePath(r.URL.Path) && r.Method != http.MethodPost {
 		setTokenHeaders(w)
 		w.Header().Set("Allow", http.MethodPost)
 		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
@@ -280,6 +289,14 @@ func (h *Handler) isTokenPath(path string) bool {
 	}
 	prefix := issuerPath(h.issuer)
 	return prefix != "" && path == prefix+tokenPath
+}
+
+func (h *Handler) isRevokePath(path string) bool {
+	if path == revokePath {
+		return true
+	}
+	prefix := issuerPath(h.issuer)
+	return prefix != "" && path == prefix+revokePath
 }
 
 func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {

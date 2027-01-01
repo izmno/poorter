@@ -203,6 +203,13 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		return nil, err
 	}
 	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:    oidc.Revocation,
+		Path:    "/revoke",
+		Handler: oauthHandler,
+	}); err != nil {
+		return nil, err
+	}
+	if err := oidcHandler.Register(oidc.Endpoint{
 		Kind:    oidc.Userinfo,
 		Path:    "/userinfo",
 		Handler: oidcHandler.UserinfoHandler(),
