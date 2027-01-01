@@ -1,5 +1,5 @@
 // Package oauth serves the authorization and token endpoints, issues
-// single-use PKCE authorization codes, and records those codes as hashes.
+// single-use PKCE authorization codes, and rotates hashed refresh tokens.
 package oauth
 
 import (
@@ -23,14 +23,16 @@ import (
 )
 
 const (
-	authorizePath              = "/authorize"
-	tokenPath                  = "/token"
-	codeLifetime               = 60 * time.Second
-	defaultAccessTokenLifetime = 10 * time.Minute
-	defaultTokenRateLimit      = 60
-	codeBytes                  = 32
-	maxNonceChars              = 512
-	maxResourceBytes           = 2048
+	authorizePath                  = "/authorize"
+	tokenPath                      = "/token"
+	codeLifetime                   = 60 * time.Second
+	defaultAccessTokenLifetime     = 10 * time.Minute
+	defaultRefreshIdleLifetime     = 14 * 24 * time.Hour
+	defaultRefreshAbsoluteLifetime = 90 * 24 * time.Hour
+	defaultTokenRateLimit          = 60
+	codeBytes                      = 32
+	maxNonceChars                  = 512
+	maxResourceBytes               = 2048
 
 	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
@@ -66,6 +68,15 @@ type TokenStore interface {
 	InsertAccessToken(ctx context.Context, rec store.AccessToken) error
 	RevokeAccessTokensForCode(ctx context.Context, codeHash string, now time.Time) error
 	AccessTokenRevoked(ctx context.Context, jti string) (bool, error)
+}
+
+// RefreshStore persists hashed refresh tokens and rotates them atomically.
+type RefreshStore interface {
+	InsertRefreshToken(ctx context.Context, rec store.RefreshToken) error
+	GetRefreshToken(ctx context.Context, tokenHash string) (store.RefreshToken, error)
+	RotateRefreshToken(ctx context.Context, oldHash, clientID string, next store.RefreshToken, now time.Time, idle, absolute time.Duration) (store.RefreshToken, error)
+	RevokeRefreshGrant(ctx context.Context, grantID string, now time.Time) error
+	RefreshGrantRevoked(ctx context.Context, grantID string) (bool, error)
 }
 
 // ClientResolver resolves a client and validates the redirect URI.
@@ -128,40 +139,49 @@ type AllowResourceFunc func(resource string) bool
 
 // Options configures the authorization and token handler.
 type Options struct {
-	Issuer              string
-	Audience            string
-	Clients             ClientResolver
-	Codes               CodeStore
-	Tokens              TokenStore
-	Signer              TokenSigner
-	SignIn              SignInFunc
-	BeginSignIn         BeginSignInFunc
-	AllowResource       AllowResourceFunc
-	AccessTokenLifetime time.Duration
-	TokenRateLimit      int
-	Now                 func() time.Time
-	RandRead            func([]byte) (int, error)
-	Log                 func(msg string)
+	Issuer                  string
+	Audience                string
+	Clients                 ClientResolver
+	Codes                   CodeStore
+	Tokens                  TokenStore
+	Signer                  TokenSigner
+	SignIn                  SignInFunc
+	BeginSignIn             BeginSignInFunc
+	AllowResource           AllowResourceFunc
+	AccessTokenLifetime     time.Duration
+	RefreshIdleLifetime     time.Duration
+	RefreshAbsoluteLifetime time.Duration
+	TokenRateLimit          int
+	Now                     func() time.Time
+	RandRead                func([]byte) (int, error)
+	Log                     func(msg string)
+	OnRefreshReuse          func()
+	Refresh                 RefreshStore
 }
 
 // Handler serves GET /authorize and POST /token.
 type Handler struct {
-	issuer              string
-	audience            string
-	clients             ClientResolver
-	codes               CodeStore
-	tokens              TokenStore
-	signer              TokenSigner
-	signIn              SignInFunc
-	beginSignIn         BeginSignInFunc
-	allowResource       AllowResourceFunc
-	accessTokenLifetime time.Duration
-	limiter             *ipLimiter
-	now                 func() time.Time
-	randRead            func([]byte) (int, error)
-	log                 func(msg string)
-	beforeStoreToken    func()
-	mux                 *http.ServeMux
+	issuer                   string
+	audience                 string
+	clients                  ClientResolver
+	codes                    CodeStore
+	tokens                   TokenStore
+	refresh                  RefreshStore
+	signer                   TokenSigner
+	signIn                   SignInFunc
+	beginSignIn              BeginSignInFunc
+	allowResource            AllowResourceFunc
+	accessTokenLifetime      time.Duration
+	refreshIdleLifetime      time.Duration
+	refreshAbsoluteLifetime  time.Duration
+	onRefreshReuse           func()
+	limiter                  *ipLimiter
+	now                      func() time.Time
+	randRead                 func([]byte) (int, error)
+	log                      func(msg string)
+	beforeStoreToken         func()
+	beforeStoreRefreshAccess func()
+	mux                      *http.ServeMux
 }
 
 // New returns an authorization handler for the configured issuer.
@@ -178,6 +198,14 @@ func New(opts Options) *Handler {
 	if lifetime <= 0 {
 		lifetime = defaultAccessTokenLifetime
 	}
+	idle := opts.RefreshIdleLifetime
+	if idle <= 0 {
+		idle = defaultRefreshIdleLifetime
+	}
+	absolute := opts.RefreshAbsoluteLifetime
+	if absolute <= 0 {
+		absolute = defaultRefreshAbsoluteLifetime
+	}
 	issuer := strings.TrimRight(strings.TrimSpace(opts.Issuer), "/")
 	audience := strings.TrimSpace(opts.Audience)
 	if audience == "" {
@@ -192,21 +220,25 @@ func New(opts Options) *Handler {
 		logf = func(msg string) { log.Print(msg) }
 	}
 	h := &Handler{
-		issuer:              issuer,
-		audience:            audience,
-		clients:             opts.Clients,
-		codes:               opts.Codes,
-		tokens:              opts.Tokens,
-		signer:              opts.Signer,
-		signIn:              opts.SignIn,
-		beginSignIn:         opts.BeginSignIn,
-		allowResource:       opts.AllowResource,
-		accessTokenLifetime: lifetime,
-		limiter:             newIPLimiter(rateLimit, time.Minute),
-		now:                 now,
-		randRead:            randRead,
-		log:                 logf,
-		mux:                 http.NewServeMux(),
+		issuer:                  issuer,
+		audience:                audience,
+		clients:                 opts.Clients,
+		codes:                   opts.Codes,
+		tokens:                  opts.Tokens,
+		refresh:                 opts.Refresh,
+		signer:                  opts.Signer,
+		signIn:                  opts.SignIn,
+		beginSignIn:             opts.BeginSignIn,
+		allowResource:           opts.AllowResource,
+		accessTokenLifetime:     lifetime,
+		refreshIdleLifetime:     idle,
+		refreshAbsoluteLifetime: absolute,
+		onRefreshReuse:          opts.OnRefreshReuse,
+		limiter:                 newIPLimiter(rateLimit, time.Minute),
+		now:                     now,
+		randRead:                randRead,
+		log:                     logf,
+		mux:                     http.NewServeMux(),
 	}
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
 	h.mux.HandleFunc(tokenPath, h.serveToken)

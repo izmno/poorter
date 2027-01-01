@@ -79,21 +79,25 @@ type CORS struct {
 // Config is the loaded and validated configuration. Secret values are held
 // only in memory and must never be written to logs or error messages.
 type Config struct {
-	Issuer                 string
-	Listen                 string
-	Audience               string
-	AccessTokenLifetime    time.Duration
-	AccessTokenLifetimeRaw string
-	TokenRateLimit         int
-	TokenRateLimitSet      bool
-	Clients                []Client
-	Registry               *clients.Registry
-	CIMD                   clients.Policy
-	Resolver               *clients.Resolver
-	Connectors             []Connector
-	Store                  Store
-	Keys                   Keys
-	CORS                   CORS
+	Issuer                     string
+	Listen                     string
+	Audience                   string
+	AccessTokenLifetime        time.Duration
+	AccessTokenLifetimeRaw     string
+	RefreshIdleLifetime        time.Duration
+	RefreshIdleLifetimeRaw     string
+	RefreshAbsoluteLifetime    time.Duration
+	RefreshAbsoluteLifetimeRaw string
+	TokenRateLimit             int
+	TokenRateLimitSet          bool
+	Clients                    []Client
+	Registry                   *clients.Registry
+	CIMD                       clients.Policy
+	Resolver                   *clients.Resolver
+	Connectors                 []Connector
+	Store                      Store
+	Keys                       Keys
+	CORS                       CORS
 }
 
 type configError struct {
@@ -157,17 +161,19 @@ var corsFields = map[string]fieldSpec{
 }
 
 var rootFields = map[string]fieldSpec{
-	"issuer":                {kind: kindHTTPSURL, required: true},
-	"listen":                {kind: kindString},
-	"audience":              {kind: kindHTTPSURL},
-	"access_token_lifetime": {kind: kindString},
-	"token_rate_limit":      {kind: kindInt},
-	"clients":               {kind: kindMapList, fields: clientFields},
-	"connectors":            {kind: kindMapList, fields: connectorFields},
-	"store":                 {kind: kindMap, fields: storeFields},
-	"keys":                  {kind: kindMap, required: true, fields: keysFields},
-	"cimd":                  {kind: kindMap, fields: cimdFields},
-	"cors":                  {kind: kindMap, fields: corsFields},
+	"issuer":                          {kind: kindHTTPSURL, required: true},
+	"listen":                          {kind: kindString},
+	"audience":                        {kind: kindHTTPSURL},
+	"access_token_lifetime":           {kind: kindString},
+	"refresh_token_idle_lifetime":     {kind: kindString},
+	"refresh_token_absolute_lifetime": {kind: kindString},
+	"token_rate_limit":                {kind: kindInt},
+	"clients":                         {kind: kindMapList, fields: clientFields},
+	"connectors":                      {kind: kindMapList, fields: connectorFields},
+	"store":                           {kind: kindMap, fields: storeFields},
+	"keys":                            {kind: kindMap, required: true, fields: keysFields},
+	"cimd":                            {kind: kindMap, fields: cimdFields},
+	"cors":                            {kind: kindMap, fields: corsFields},
 }
 
 type envLookup func(string) (string, bool)
@@ -585,6 +591,12 @@ func buildConfig(values map[string]any) *Config {
 	if v, ok := values["access_token_lifetime"].(string); ok {
 		cfg.AccessTokenLifetimeRaw = v
 	}
+	if v, ok := values["refresh_token_idle_lifetime"].(string); ok {
+		cfg.RefreshIdleLifetimeRaw = v
+	}
+	if v, ok := values["refresh_token_absolute_lifetime"].(string); ok {
+		cfg.RefreshAbsoluteLifetimeRaw = v
+	}
 	if v, ok := values["token_rate_limit"].(int); ok {
 		cfg.TokenRateLimit = v
 		cfg.TokenRateLimitSet = true
@@ -726,7 +738,32 @@ func validateTokenSettings(file string, cfg *Config) error {
 	if cfg.TokenRateLimit < 1 || cfg.TokenRateLimit > 10000 {
 		return configErrorf(file, "invalid value for key %q", "token_rate_limit")
 	}
+	idle, err := parseRefreshLifetime(cfg.RefreshIdleLifetimeRaw, 14*24*time.Hour)
+	if err != nil {
+		return configErrorf(file, "invalid value for key %q", "refresh_token_idle_lifetime")
+	}
+	absolute, err := parseRefreshLifetime(cfg.RefreshAbsoluteLifetimeRaw, 90*24*time.Hour)
+	if err != nil {
+		return configErrorf(file, "invalid value for key %q", "refresh_token_absolute_lifetime")
+	}
+	if idle > absolute {
+		return configErrorf(file, "invalid value for key %q", "refresh_token_idle_lifetime")
+	}
+	cfg.RefreshIdleLifetime = idle
+	cfg.RefreshAbsoluteLifetime = absolute
 	return nil
+}
+
+func parseRefreshLifetime(raw string, fallback time.Duration) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, nil
+	}
+	lifetime, err := time.ParseDuration(raw)
+	if err != nil || lifetime < time.Second || lifetime%time.Second != 0 {
+		return 0, fmt.Errorf("invalid refresh token lifetime")
+	}
+	return lifetime, nil
 }
 
 func resolveSecrets(file string, cfg *Config, lookup envLookup) error {
