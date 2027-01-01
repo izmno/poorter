@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/izmno/poorter/internal/connectors"
+	"github.com/izmno/poorter/internal/consent"
 	"github.com/izmno/poorter/internal/keys"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/oidc"
@@ -179,6 +180,16 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		SessionIdleLifetime:     cfg.SessionIdleLifetime,
 		SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
 	}
+	consentHandler := consent.New(consent.Options{
+		Issuer:                  cfg.Issuer,
+		Requests:                db,
+		Sessions:                db,
+		Users:                   db,
+		Clients:                 cfg.Resolver,
+		SessionIdleLifetime:     cfg.SessionIdleLifetime,
+		SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
+	})
+	oauthOpts.StartConsent = consentHandler.StartConsent
 	var connHandler *connectors.Handler
 	if len(cfg.Connectors) > 0 {
 		list := make([]connectors.Config, 0, len(cfg.Connectors))
@@ -215,6 +226,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		oauthOpts.BeginSignIn = built.BeginSignIn
 	}
 	oauthHandler := oauth.New(oauthOpts)
+	consentHandler.SetFinisher(oauthHandler)
 	if connHandler != nil {
 		connHandler.SetCompleter(oauthHandler)
 	}
@@ -257,16 +269,22 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		return nil, err
 	}
 	if connHandler == nil {
-		return oidcHandler, nil
+		return mountConsent(cfg.Issuer, oidcHandler, consentHandler, nil), nil
 	}
-	return mountCallbacks(cfg.Issuer, oidcHandler, connHandler), nil
+	return mountConsent(cfg.Issuer, oidcHandler, consentHandler, connHandler), nil
 }
 
-func mountCallbacks(issuer string, protocol, callbacks http.Handler) http.Handler {
+func mountConsent(issuer string, protocol, consentHandler, callbacks http.Handler) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/callback/", callbacks)
+	mux.Handle("/consent", consentHandler)
+	if callbacks != nil {
+		mux.Handle("/callback/", callbacks)
+	}
 	if prefix := issuerMountPath(issuer); prefix != "" {
-		mux.Handle(prefix+"/callback/", callbacks)
+		mux.Handle(prefix+"/consent", consentHandler)
+		if callbacks != nil {
+			mux.Handle(prefix+"/callback/", callbacks)
+		}
 	}
 	mux.Handle("/", protocol)
 	return mux

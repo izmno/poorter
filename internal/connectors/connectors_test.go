@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/consent"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
 
@@ -97,17 +98,28 @@ func startEnv(t *testing.T, driver string) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oauthHandler := oauth.New(oauth.Options{
-		Issuer:      testIssuer,
-		Clients:     resolver,
-		Codes:       st,
-		Sessions:    st,
-		BeginSignIn: conn.BeginSignIn,
-		Now:         clock.Now,
+	consentHandler := consent.New(consent.Options{
+		Issuer:   testIssuer,
+		Requests: st,
+		Sessions: st,
+		Users:    st,
+		Clients:  resolver,
+		Now:      clock.Now,
 	})
+	oauthHandler := oauth.New(oauth.Options{
+		Issuer:       testIssuer,
+		Clients:      resolver,
+		Codes:        st,
+		Sessions:     st,
+		BeginSignIn:  conn.BeginSignIn,
+		StartConsent: consentHandler.StartConsent,
+		Now:          clock.Now,
+	})
+	consentHandler.SetFinisher(oauthHandler)
 	conn.SetCompleter(oauthHandler)
 	mux := http.NewServeMux()
 	mux.Handle("/authorize", oauthHandler)
+	mux.Handle("/consent", consentHandler)
 	mux.Handle("/logout", oauthHandler)
 	mux.Handle("/callback/", conn)
 	return &testEnv{t: t, up: up, handler: mux, oauth: oauthHandler, conn: conn, store: st, clock: clock, logs: logs}
@@ -576,11 +588,12 @@ func TestConsentGateStaticClientGetsCode(t *testing.T) {
 	}
 }
 
-func TestConsentGateCIMDClientGetsConsentRequired(t *testing.T) {
+func TestConsentGateCIMDClientStartsSignIn(t *testing.T) {
 	env := startEnv(t, store.DriverSQLite)
 	cimdID := "https://client.example.com/oauth.json"
 	env.handler = consentMux(t, env, clients.Client{
 		ID:           cimdID,
+		Name:         "Example MCP",
 		RedirectURIs: []string{testRedirect},
 		CIMD:         true,
 		PreApproved:  false,
@@ -598,32 +611,71 @@ func TestConsentGateCIMDClientGetsConsentRequired(t *testing.T) {
 		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 	}
 	loc := rec.Header().Get("Location")
-	if strings.HasPrefix(loc, env.up.issuer) {
-		t.Fatal("CIMD client was sent upstream")
-	}
-	parsed := parseQuery(t, loc)
-	if parsed.Get("error") != "consent_required" {
-		t.Fatalf("error = %q, want consent_required", parsed.Get("error"))
-	}
-	if parsed.Get("state") != "xyz" {
-		t.Fatalf("state = %q", parsed.Get("state"))
-	}
-	if parsed.Get("iss") != testIssuer {
-		t.Fatalf("iss = %q", parsed.Get("iss"))
+	if !strings.HasPrefix(loc, env.up.issuer+"/authorize?") {
+		t.Fatalf("CIMD client was not sent upstream: %q", loc)
 	}
 	stored, err := env.store.ListAuthorizationCodes(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(stored) != 0 {
-		t.Fatal("CIMD client stored an authorization code")
+		t.Fatal("CIMD client stored an authorization code before consent")
 	}
-	states, err := env.store.ListUpstreamStates(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(states) != 0 {
-		t.Fatal("CIMD client started upstream state")
+}
+
+func TestCONS02SignInShowsConsentPage(t *testing.T) {
+	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			env := startEnv(t, driver)
+			cimdID := "https://client.example.com/oauth.json"
+			env.handler = consentMux(t, env, clients.Client{
+				ID:           cimdID,
+				Name:         "Example MCP",
+				RedirectURIs: []string{testRedirect},
+				CIMD:         true,
+				PreApproved:  false,
+			})
+			q := url.Values{}
+			q.Set("response_type", "code")
+			q.Set("client_id", cimdID)
+			q.Set("redirect_uri", testRedirect)
+			q.Set("code_challenge", testChallenge)
+			q.Set("code_challenge_method", "S256")
+			q.Set("state", "xyz")
+			start := httptest.NewRecorder()
+			env.handler.ServeHTTP(start, httptest.NewRequest(http.MethodGet, "/authorize?"+q.Encode(), nil))
+			if start.Code != http.StatusFound {
+				t.Fatalf("authorize status = %d body %s", start.Code, start.Body.String())
+			}
+			upstream := parseQuery(t, start.Header().Get("Location"))
+			var bind *http.Cookie
+			for _, c := range start.Result().Cookies() {
+				if c.Name == cookieName {
+					bind = c
+				}
+			}
+			if bind == nil {
+				t.Fatal("missing browser-binding cookie")
+			}
+			code := env.up.issueCode(upstream.Get("code_challenge"), upstream.Get("nonce"))
+			rec := env.callback("corp", "code="+url.QueryEscape(code)+"&state="+url.QueryEscape(upstream.Get("state")), bind)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("callback status = %d body %s", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Location") != "" {
+				t.Fatalf("consent redirected to %q", rec.Header().Get("Location"))
+			}
+			if !strings.Contains(rec.Body.String(), "Example MCP") {
+				t.Fatalf("consent page missing client name: %s", rec.Body.String())
+			}
+			stored, err := env.store.ListAuthorizationCodes(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(stored) != 0 {
+				t.Fatal("code issued before consent")
+			}
+		})
 	}
 }
 
@@ -728,16 +780,30 @@ func (f fixedResolver) Authorize(_ context.Context, clientID, redirectURI string
 
 func consentMux(t *testing.T, env *testEnv, client clients.Client) http.Handler {
 	t.Helper()
-	oauthHandler := oauth.New(oauth.Options{
-		Issuer:      testIssuer,
-		Clients:     fixedResolver{client: client},
-		Codes:       env.store,
-		BeginSignIn: env.conn.BeginSignIn,
-		Now:         env.clock.Now,
+	resolver := fixedResolver{client: client}
+	consentHandler := consent.New(consent.Options{
+		Issuer:   testIssuer,
+		Requests: env.store,
+		Sessions: env.store,
+		Users:    env.store,
+		Clients:  resolver,
+		Now:      env.clock.Now,
 	})
+	oauthHandler := oauth.New(oauth.Options{
+		Issuer:       testIssuer,
+		Clients:      resolver,
+		Codes:        env.store,
+		Sessions:     env.store,
+		BeginSignIn:  env.conn.BeginSignIn,
+		StartConsent: consentHandler.StartConsent,
+		Now:          env.clock.Now,
+	})
+	consentHandler.SetFinisher(oauthHandler)
 	env.conn.SetCompleter(oauthHandler)
 	mux := http.NewServeMux()
 	mux.Handle("/authorize", oauthHandler)
+	mux.Handle("/consent", consentHandler)
+	mux.Handle("/logout", oauthHandler)
 	mux.Handle("/callback/", env.conn)
 	return mux
 }

@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS poorter_consent_requests (
+	request_hash CHAR(64) NOT NULL,
+	csrf_hash CHAR(64) NOT NULL,
+	session_hash CHAR(64) NOT NULL,
+	user_id CHAR(36) NOT NULL,
+	client_id VARCHAR(2048) NOT NULL,
+	client_name TEXT NOT NULL,
+	redirect_uri VARCHAR(2048) NOT NULL,
+	client_state TEXT NOT NULL,
+	has_client_state TINYINT NOT NULL,
+	code_challenge VARCHAR(128) NOT NULL,
+	resource TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	nonce VARCHAR(512) NOT NULL,
+	redirect_uri_requested TINYINT NOT NULL,
+	auth_time DATETIME(6) NOT NULL,
+	created_at DATETIME(6) NOT NULL,
+	expires_at DATETIME(6) NOT NULL,
+	decided_at DATETIME(6) NULL,
+	PRIMARY KEY (request_hash),
+	KEY poorter_consent_requests_session (session_hash)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

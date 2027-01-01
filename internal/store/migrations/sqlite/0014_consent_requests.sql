@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS poorter_consent_requests (
+	request_hash TEXT NOT NULL PRIMARY KEY,
+	csrf_hash TEXT NOT NULL,
+	session_hash TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	client_id TEXT NOT NULL,
+	client_name TEXT NOT NULL,
+	redirect_uri TEXT NOT NULL,
+	client_state TEXT NOT NULL,
+	has_client_state INTEGER NOT NULL,
+	code_challenge TEXT NOT NULL,
+	resource TEXT NOT NULL,
+	scope TEXT NOT NULL,
+	nonce TEXT NOT NULL,
+	redirect_uri_requested INTEGER NOT NULL,
+	auth_time TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	decided_at TEXT NULL
+);

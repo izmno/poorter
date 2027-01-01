@@ -133,9 +133,6 @@ type SignInResult struct {
 
 // SignInFunc completes the upstream sign-in step. A nil function means
 // sign-in is not available yet, and a validated request cannot complete.
-//
-// Code issuance currently has no consent gate. Do not wire this hook in
-// serve until consent lands.
 type SignInFunc func(ctx context.Context, r *http.Request) (SignInResult, error)
 
 // PendingAuthorization is a validated authorization request waiting for
@@ -159,12 +156,15 @@ type PendingAuthorization struct {
 type BeginSignInFunc func(w http.ResponseWriter, r *http.Request, pending PendingAuthorization)
 
 // ConsentAllows reports whether a validated authorization may continue
-// without an interactive consent step. Until a consent screen is
-// implemented, only an operator-listed static client (PreApproved) is
-// allowed. A later consent screen replaces this function.
+// without an interactive consent step. A pre-approved static client skips
+// consent. Any other client needs a consent decision.
 func ConsentAllows(client clients.Client) bool {
 	return client.PreApproved
 }
+
+// StartConsentFunc shows the consent page for a signed-in user. It must
+// write the response.
+type StartConsentFunc func(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string, authTime time.Time)
 
 // AllowResourceFunc reports whether a syntactically valid resource URI is
 // allowed. A nil function means syntactic checks only.
@@ -183,6 +183,7 @@ type Options struct {
 	Signer                  TokenSigner
 	SignIn                  SignInFunc
 	BeginSignIn             BeginSignInFunc
+	StartConsent            StartConsentFunc
 	AllowResource           AllowResourceFunc
 	AllowedResources        []string
 	AccessTokenLifetime     time.Duration
@@ -213,6 +214,7 @@ type Handler struct {
 	signer                   TokenSigner
 	signIn                   SignInFunc
 	beginSignIn              BeginSignInFunc
+	startConsent             StartConsentFunc
 	allowResource            AllowResourceFunc
 	allowedResources         []string
 	accessTokenLifetime      time.Duration
@@ -292,6 +294,7 @@ func New(opts Options) *Handler {
 		signer:                  opts.Signer,
 		signIn:                  opts.SignIn,
 		beginSignIn:             opts.BeginSignIn,
+		startConsent:            opts.StartConsent,
 		allowResource:           allow,
 		allowedResources:        allowed,
 		accessTokenLifetime:     lifetime,
@@ -474,10 +477,6 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		RedirectRequested: redirectURI != "",
 	}
 	if h.beginSignIn != nil {
-		if !ConsentAllows(pending.Client) {
-			h.redirectError(w, pending.RedirectURI, "consent_required", "consent is required", pending.ClientState, pending.HasState)
-			return
-		}
 		h.beginSignIn(w, r, pending)
 		return
 	}
@@ -494,10 +493,10 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	h.CompleteAuthorization(w, r, pending, result.Subject, result.AuthTime)
 }
 
-// CompleteAuthorization issues a Poorter authorization code for a pending
-// request and redirects to the client. Until a consent screen is
-// implemented, ConsentAllows is the fail-closed gate: only a pre-approved
-// client receives a code.
+// CompleteAuthorization finishes a pending request after sign-in. A
+// pre-approved client receives a code immediately. Any other client is
+// sent to the consent step. If consent is not configured, the request
+// fails closed and no code is issued.
 func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string, authTime time.Time) {
 	setAuthorizeHeaders(w)
 	if strings.TrimSpace(subject) == "" {
@@ -509,8 +508,27 @@ func (h *Handler) CompleteAuthorization(w http.ResponseWriter, r *http.Request, 
 		client.ID = pending.ClientID
 	}
 	if !ConsentAllows(client) {
-		h.redirectError(w, pending.RedirectURI, "consent_required", "consent is required", pending.ClientState, pending.HasState)
+		if h.startConsent == nil {
+			writeErrorPage(w)
+			return
+		}
+		h.startConsent(w, r, pending, subject, authTime)
 		return
+	}
+	h.IssueApprovedAuthorization(w, r, pending, subject, authTime)
+}
+
+// IssueApprovedAuthorization issues a code for a request that has already
+// passed sign-in and, when required, consent.
+func (h *Handler) IssueApprovedAuthorization(w http.ResponseWriter, r *http.Request, pending PendingAuthorization, subject string, authTime time.Time) {
+	setAuthorizeHeaders(w)
+	if strings.TrimSpace(subject) == "" {
+		writeErrorPage(w)
+		return
+	}
+	client := pending.Client
+	if client.ID == "" {
+		client.ID = pending.ClientID
 	}
 	if authTime.IsZero() {
 		authTime = h.now()
