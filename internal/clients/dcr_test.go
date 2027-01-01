@@ -2,6 +2,7 @@ package clients
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -231,13 +232,41 @@ func TestDCR10RateLimitPerClientAddress(t *testing.T) {
 
 func TestDCRDuplicateJSONKeysRejected(t *testing.T) {
 	env := startDCREnv(t, store.DriverSQLite, DCRPolicy{})
-	body := `{"redirect_uris":["javascript:alert(1)"],"redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`
-	rec := env.post(body)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "exact",
+			body: `{"redirect_uris":["javascript:alert(1)"],"redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`,
+		},
+		{
+			name: "case variant",
+			body: `{"redirect_uris":["javascript:alert(1)"],"Redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`,
+		},
+		{
+			name: "unicode escape and case",
+			body: `{"redirect_uri\u0073":["javascript:alert(1)"],"Redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`,
+		},
+		{
+			name: "long s fold",
+			body: "{\"redirect_uriſ\":[\"javascript:alert(1)\"],\"redirect_uris\":[\"http://127.0.0.1/callback\"],\"token_endpoint_auth_method\":\"none\"}",
+		},
+		{
+			name: "kelvin fold",
+			body: "{\"redirect_uris\":[\"http://127.0.0.1/callback\"],\"token_endpoint_auth_method\":\"none\",\"Key\":true,\"key\":false}",
+		},
 	}
-	if decodeRegister(t, rec)["error"] != "invalid_client_metadata" {
-		t.Fatalf("error = %v", decodeRegister(t, rec)["error"])
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := env.post(tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+			}
+			if decodeRegister(t, rec)["error"] != "invalid_client_metadata" {
+				t.Fatalf("error = %v", decodeRegister(t, rec)["error"])
+			}
+		})
 	}
 	listed, err := env.store.ListRegisteredClients(context.Background())
 	if err != nil {
@@ -249,6 +278,34 @@ func TestDCRDuplicateJSONKeysRejected(t *testing.T) {
 	unknown := env.post(`{"redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none","software_id":"example-mcp"}`)
 	if unknown.Code != http.StatusCreated {
 		t.Fatalf("unknown field status = %d body %s", unknown.Code, unknown.Body.String())
+	}
+}
+
+func TestJSONKeyFoldMatchesEncodingJSON(t *testing.T) {
+	pairs := [][2]string{
+		{"redirect_uris", "Redirect_uris"},
+		{"redirect_uris", "redirect_uri\u0073"},
+		{"redirect_uris", "redirect_uriſ"},
+		{"key", "Key"},
+		{"status", "ſtatus"},
+	}
+	for _, pair := range pairs {
+		if !strings.EqualFold(pair[0], pair[1]) {
+			t.Fatalf("EqualFold(%q, %q) = false", pair[0], pair[1])
+		}
+		var decoded map[string]any
+		body := `{"` + pair[1] + `":true}`
+		if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var req registrationRequest
+	body := []byte(`{"Redirect_uris":["http://127.0.0.1/callback"]}`)
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.RedirectURIs) != 1 || req.RedirectURIs[0] != "http://127.0.0.1/callback" {
+		t.Fatalf("encoding/json did not fold Redirect_uris: %+v", req.RedirectURIs)
 	}
 }
 

@@ -411,7 +411,7 @@ func scanJSONValue(dec *json.Decoder) (bool, error) {
 	}
 	switch delim {
 	case '{':
-		seen := map[string]struct{}{}
+		var seen []string
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -421,10 +421,10 @@ func scanJSONValue(dec *json.Decoder) (bool, error) {
 			if !ok {
 				return false, io.ErrUnexpectedEOF
 			}
-			if _, dup := seen[key]; dup {
+			if jsonKeySeen(seen, key) {
 				return true, nil
 			}
-			seen[key] = struct{}{}
+			seen = append(seen, key)
 			nested, err := scanJSONValue(dec)
 			if err != nil || nested {
 				return nested, err
@@ -444,6 +444,15 @@ func scanJSONValue(dec *json.Decoder) (bool, error) {
 	default:
 		return false, nil
 	}
+}
+
+func jsonKeySeen(seen []string, key string) bool {
+	for _, prev := range seen {
+		if strings.EqualFold(prev, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func forbiddenRegistrationField(body []byte) bool {
