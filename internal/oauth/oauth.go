@@ -92,6 +92,10 @@ type ClientResolver interface {
 	Resolve(ctx context.Context, clientID string) (clients.Client, error)
 }
 
+type clientUseMarker interface {
+	MarkUsed(ctx context.Context, clientID string)
+}
+
 // PublishedKeyStore loads the public signing keys used to verify access tokens.
 type PublishedKeyStore interface {
 	ListPublishedKeyRecords(ctx context.Context) ([]store.PublishedKeyRecord, error)
@@ -398,6 +402,11 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	state, hasState := queryValue(query, "state")
 	if duplicatedOAuthParam(query) {
 		h.redirectError(w, safeRedirect, "invalid_request", "the request contains a repeated parameter", state, hasState)
+		return
+	}
+
+	if !resolved.Client.AllowsGrant("authorization_code") {
+		h.redirectError(w, safeRedirect, "unauthorized_client", "the client is not registered for authorization_code", state, hasState)
 		return
 	}
 
