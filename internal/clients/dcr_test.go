@@ -208,16 +208,47 @@ func TestDCR09CleanupRemovesExpiredRegistrations(t *testing.T) {
 }
 
 func TestDCR10RateLimitPerClientAddress(t *testing.T) {
-	env := startDCREnv(t, store.DriverSQLite, DCRPolicy{Enabled: true, EnabledSet: true, RateLimit: 10, RateLimitSet: true})
+	st := migratedDCRStore(t, store.DriverSQLite)
+	handler := NewRegistrationHandler(RegistrationOptions{
+		Policy: DCRPolicy{Enabled: true, EnabledSet: true},
+		Store:  st,
+	})
 	var last *httptest.ResponseRecorder
 	for i := 0; i < 11; i++ {
-		last = env.postFrom("192.0.2.10:9999", validLoopbackBody())
+		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(validLoopbackBody()))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "192.0.2.10:9999"
+		last = httptest.NewRecorder()
+		handler.ServeHTTP(last, req)
 	}
 	if last.Code != http.StatusTooManyRequests {
 		t.Fatalf("11th status = %d body %s", last.Code, last.Body.String())
 	}
 	if last.Header().Get("Retry-After") == "" {
 		t.Fatal("missing Retry-After")
+	}
+}
+
+func TestDCRDuplicateJSONKeysRejected(t *testing.T) {
+	env := startDCREnv(t, store.DriverSQLite, DCRPolicy{})
+	body := `{"redirect_uris":["javascript:alert(1)"],"redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`
+	rec := env.post(body)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	if decodeRegister(t, rec)["error"] != "invalid_client_metadata" {
+		t.Fatalf("error = %v", decodeRegister(t, rec)["error"])
+	}
+	listed, err := env.store.ListRegisteredClients(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 0 {
+		t.Fatal("duplicate-key registration was stored")
+	}
+	unknown := env.post(`{"redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none","software_id":"example-mcp"}`)
+	if unknown.Code != http.StatusCreated {
+		t.Fatalf("unknown field status = %d body %s", unknown.Code, unknown.Body.String())
 	}
 }
 

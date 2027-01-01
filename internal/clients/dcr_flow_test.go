@@ -83,6 +83,75 @@ func TestDCR13MetadataListsRegistrationEndpoint(t *testing.T) {
 	assertRegistrationEndpoint(t, true)
 }
 
+func TestDCRAuthorizeRejectsClientWithoutAuthorizationCodeGrant(t *testing.T) {
+	env := startFlow(t, store.DriverSQLite)
+	id := env.register(t, `{"client_name":"Example","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none","grant_types":["refresh_token"]}`)
+	rec := env.authorize(t, id)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	if got := mustQuery(t, rec.Header().Get("Location")).Get("error"); got != "unauthorized_client" {
+		t.Fatalf("error = %q", got)
+	}
+}
+
+func TestDCRTokenRejectsUnregisteredGrant(t *testing.T) {
+	env := startFlow(t, store.DriverSQLite)
+	id := env.register(t, `{"client_name":"Example","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code"]}`)
+	page := env.authorize(t, id)
+	if page.Code != http.StatusOK {
+		t.Fatalf("consent status = %d body %s", page.Code, page.Body.String())
+	}
+	form := consentForm(t, page.Body.String())
+	form.Set("decision", "approve")
+	approved := env.postConsent(t, form)
+	if approved.Code != http.StatusFound {
+		t.Fatalf("approve status = %d body %s", approved.Code, approved.Body.String())
+	}
+	code := mustQuery(t, approved.Header().Get("Location")).Get("code")
+	tokenRec := env.postForm(t, "/token", url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {flowLoopback},
+		"client_id":     {id},
+		"code_verifier": {flowVerifier},
+	})
+	if tokenRec.Code != http.StatusOK {
+		t.Fatalf("token status = %d body %s", tokenRec.Code, tokenRec.Body.String())
+	}
+	refresh, _ := decodeMap(t, tokenRec)["refresh_token"].(string)
+	if refresh == "" {
+		refresh = "unused-refresh-token-value-with-entropy"
+	}
+	refreshRec := env.postForm(t, "/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh},
+		"client_id":     {id},
+	})
+	if refreshRec.Code != http.StatusBadRequest {
+		t.Fatalf("refresh status = %d body %s", refreshRec.Code, refreshRec.Body.String())
+	}
+	if decodeMap(t, refreshRec)["error"] != "unauthorized_client" {
+		t.Fatalf("refresh error = %v", decodeMap(t, refreshRec)["error"])
+	}
+}
+
+func TestDCRRegisteredClientNameEscapedOnConsentPage(t *testing.T) {
+	env := startFlow(t, store.DriverSQLite)
+	id := env.register(t, `{"client_name":"<script>alert(1)</script>","redirect_uris":["http://127.0.0.1/callback"],"token_endpoint_auth_method":"none"}`)
+	rec := env.authorize(t, id)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatal("registered client name was not escaped")
+	}
+	if !strings.Contains(body, html.EscapeString("<script>alert(1)</script>")) {
+		t.Fatalf("escaped name missing: %s", body)
+	}
+}
+
 func TestDCRRegisteredClientTokenRefreshRevokeAndLogout(t *testing.T) {
 	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
 		t.Run(driver, func(t *testing.T) {

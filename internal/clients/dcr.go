@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -377,6 +378,9 @@ func parseRegistrationRequest(body []byte) (registrationRequest, string) {
 	if forbiddenRegistrationField(body) {
 		return req, errInvalidClientMetadata
 	}
+	if jsonHasDuplicateKeys([]byte(trimmed)) {
+		return req, errInvalidClientMetadata
+	}
 	dec := json.NewDecoder(strings.NewReader(trimmed))
 	if err := dec.Decode(&req); err != nil {
 		return req, errInvalidClientMetadata
@@ -385,6 +389,61 @@ func parseRegistrationRequest(body []byte) (registrationRequest, string) {
 		return req, errInvalidClientMetadata
 	}
 	return req, ""
+}
+
+func jsonHasDuplicateKeys(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dup, err := scanJSONValue(dec)
+	if err != nil {
+		return false
+	}
+	return dup
+}
+
+func scanJSONValue(dec *json.Decoder) (bool, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return false, nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]struct{}{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return false, io.ErrUnexpectedEOF
+			}
+			if _, dup := seen[key]; dup {
+				return true, nil
+			}
+			seen[key] = struct{}{}
+			nested, err := scanJSONValue(dec)
+			if err != nil || nested {
+				return nested, err
+			}
+		}
+		_, err := dec.Token()
+		return false, err
+	case '[':
+		for dec.More() {
+			nested, err := scanJSONValue(dec)
+			if err != nil || nested {
+				return nested, err
+			}
+		}
+		_, err := dec.Token()
+		return false, err
+	default:
+		return false, nil
+	}
 }
 
 func forbiddenRegistrationField(body []byte) bool {

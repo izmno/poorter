@@ -91,16 +91,6 @@ func (e *dcrEnv) post(body string) *httptest.ResponseRecorder {
 	return rec
 }
 
-func (e *dcrEnv) postFrom(addr, body string) *httptest.ResponseRecorder {
-	e.t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.RemoteAddr = addr
-	rec := httptest.NewRecorder()
-	e.handler.ServeHTTP(rec, req)
-	return rec
-}
-
 func decodeRegister(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	var body map[string]any

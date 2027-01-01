@@ -91,6 +91,10 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusUnauthorized, "invalid_client", usedBasic)
 		return
 	}
+	if !client.AllowsGrant("authorization_code") {
+		writeTokenError(w, http.StatusBadRequest, "unauthorized_client", usedBasic)
+		return
+	}
 
 	code, hasCode := formValue(r.PostForm, "code")
 	redirectURI, hasRedirect := formValue(r.PostForm, "redirect_uri")

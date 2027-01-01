@@ -405,6 +405,11 @@ func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !resolved.Client.AllowsGrant("authorization_code") {
+		h.redirectError(w, safeRedirect, "unauthorized_client", "the client is not registered for authorization_code", state, hasState)
+		return
+	}
+
 	responseType, _ := queryValue(query, "response_type")
 	if responseType != "code" {
 		h.redirectError(w, safeRedirect, "unsupported_response_type", "response_type must be code", state, hasState)
