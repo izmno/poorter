@@ -130,7 +130,9 @@ func runServe(args []string, stdout, stderr io.Writer, lookup envLookup) int {
 func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Handler, error) {
 	oidcHandler := oidc.New(oidc.Options{
 		Issuer:      cfg.Issuer,
+		Audience:    cfg.Audience,
 		Keys:        db,
+		Tokens:      db,
 		CORSOrigins: cfg.CORS.AllowedOrigins,
 	})
 	masterKey, err := keys.ParseMasterKey(cfg.Keys.MasterKey)
@@ -197,6 +199,13 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Handler:     oauthHandler,
 		GrantTypes:  []string{"authorization_code", "refresh_token"},
 		AuthMethods: []string{"none", "client_secret_basic", "client_secret_post"},
+	}); err != nil {
+		return nil, err
+	}
+	if err := oidcHandler.Register(oidc.Endpoint{
+		Kind:    oidc.Userinfo,
+		Path:    "/userinfo",
+		Handler: oidcHandler.UserinfoHandler(),
 	}); err != nil {
 		return nil, err
 	}

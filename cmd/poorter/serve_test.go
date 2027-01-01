@@ -129,6 +129,20 @@ func TestServeDiscoveryAndJWKS(t *testing.T) {
 	if got, _ := body["grant_types_supported"].([]any); len(got) != 2 || got[0] != "authorization_code" || got[1] != "refresh_token" {
 		t.Fatalf("grant_types_supported = %v", body["grant_types_supported"])
 	}
+	if body["userinfo_endpoint"] != "https://auth.example.com/userinfo" {
+		t.Fatalf("userinfo_endpoint = %v", body["userinfo_endpoint"])
+	}
+
+	userinfo := getURL(t, "http://"+listen+"/userinfo")
+	if userinfo.status != http.StatusUnauthorized {
+		t.Fatalf("userinfo status = %d", userinfo.status)
+	}
+	if !strings.HasPrefix(userinfo.header.Get("WWW-Authenticate"), "Bearer") {
+		t.Fatalf("userinfo WWW-Authenticate = %q", userinfo.header.Get("WWW-Authenticate"))
+	}
+	if userinfo.header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("userinfo Cache-Control = %q", userinfo.header.Get("Cache-Control"))
+	}
 	if got, _ := body["response_types_supported"].([]any); len(got) != 1 || got[0] != "code" {
 		t.Fatalf("response_types_supported = %v", body["response_types_supported"])
 	}
