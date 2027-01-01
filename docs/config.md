@@ -58,6 +58,19 @@ allowed_resources:
 
 `refresh_token_absolute_lifetime` is a Go duration in whole seconds. The default is `2160h` (90 days). A refresh token cannot be used after this lifetime from grant creation, even if it was refreshed recently. The idle lifetime must not exceed the absolute lifetime.
 
+## Sessions
+
+```yaml
+session_idle_lifetime: 12h
+session_absolute_lifetime: 168h
+```
+
+`session_idle_lifetime` is a Go duration in whole seconds. The default is `12h`. A browser session that is unused for longer than this lifetime is ended.
+
+`session_absolute_lifetime` is a Go duration in whole seconds. The default is `168h` (7 days). A session cannot be used after this lifetime from creation, even if it was used recently. The idle lifetime must not exceed the absolute lifetime.
+
+After a successful upstream sign-in, Poorter sets a `__Host-poorter_session` cookie. The cookie is `Secure`, `HttpOnly`, `SameSite=Lax`, `Path=/`, and host-only. The session id is stored only as a hash. A later `/authorize` from the same browser with a valid session continues as that user without another upstream sign-in. Disabling a user ends that user's sessions.
+
 `token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After` and do not resolve the client. The limiter tracks a bounded number of client addresses and evicts the oldest. Behind a reverse proxy, every client shares the proxy address and therefore shares one limit.
 
 ## Client ID Metadata Documents
