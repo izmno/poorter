@@ -5,8 +5,10 @@ package connectors
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,10 +29,15 @@ import (
 const (
 	callbackPrefix = "/callback/"
 	cookieName     = "__Host-poorter-upstream"
+	sessionCookie  = "__Host-poorter_session"
 	stateLifetime  = 10 * time.Minute
 	stateBytes     = 32
 	nonceBytes     = 32
 	verifierBytes  = 32
+	sessionBytes   = 32
+
+	defaultSessionIdleLifetime     = 12 * time.Hour
+	defaultSessionAbsoluteLifetime = 7 * 24 * time.Hour
 
 	errorPageCSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
 )
@@ -117,34 +124,49 @@ type AccountResolver interface {
 	ResolveSignIn(ctx context.Context, req store.SignInRequest) (store.User, error)
 }
 
+// SessionStore persists hashed browser SSO sessions.
+type SessionStore interface {
+	InsertSession(ctx context.Context, rec store.Session) error
+	UseSession(ctx context.Context, sessionHash string, now time.Time, idle, absolute time.Duration) (store.Session, error)
+	RevokeSession(ctx context.Context, sessionHash string, now time.Time) error
+}
+
 // Options configures the callback handler and oidc connectors.
 type Options struct {
-	Issuer         string
-	Connectors     []Config
-	States         StateStore
-	Accounts       AccountResolver
-	SignupPolicy   string
-	AllowedEmails  []string
-	AllowedDomains []string
-	Fetch          Fetcher
-	Now            func() time.Time
-	Log            *log.Logger
+	Issuer                  string
+	Connectors              []Config
+	States                  StateStore
+	Accounts                AccountResolver
+	SignupPolicy            string
+	AllowedEmails           []string
+	AllowedDomains          []string
+	Fetch                   Fetcher
+	Now                     func() time.Time
+	Log                     *log.Logger
+	Sessions                SessionStore
+	SessionIdleLifetime     time.Duration
+	SessionAbsoluteLifetime time.Duration
+	RandRead                func([]byte) (int, error)
 }
 
 // Handler serves /callback/{connector} and starts sign-in for /authorize.
 type Handler struct {
-	issuer         string
-	connectors     map[string]Connector
-	order          []string
-	states         StateStore
-	accounts       AccountResolver
-	signupPolicy   string
-	allowedEmails  []string
-	allowedDomains []string
-	trustEmail     map[string]bool
-	completer      Completer
-	now            func() time.Time
-	log            *log.Logger
+	issuer                  string
+	connectors              map[string]Connector
+	order                   []string
+	states                  StateStore
+	accounts                AccountResolver
+	signupPolicy            string
+	allowedEmails           []string
+	allowedDomains          []string
+	trustEmail              map[string]bool
+	completer               Completer
+	now                     func() time.Time
+	log                     *log.Logger
+	sessions                SessionStore
+	sessionIdleLifetime     time.Duration
+	sessionAbsoluteLifetime time.Duration
+	randRead                func([]byte) (int, error)
 }
 
 // New builds oidc connectors from config.
@@ -161,17 +183,33 @@ func New(opts Options) (*Handler, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	idle := opts.SessionIdleLifetime
+	if idle <= 0 {
+		idle = defaultSessionIdleLifetime
+	}
+	absolute := opts.SessionAbsoluteLifetime
+	if absolute <= 0 {
+		absolute = defaultSessionAbsoluteLifetime
+	}
+	randRead := opts.RandRead
+	if randRead == nil {
+		randRead = rand.Read
+	}
 	h := &Handler{
-		issuer:         strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
-		connectors:     map[string]Connector{},
-		states:         opts.States,
-		accounts:       opts.Accounts,
-		signupPolicy:   opts.SignupPolicy,
-		allowedEmails:  append([]string(nil), opts.AllowedEmails...),
-		allowedDomains: append([]string(nil), opts.AllowedDomains...),
-		trustEmail:     map[string]bool{},
-		now:            now,
-		log:            logger,
+		issuer:                  strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
+		connectors:              map[string]Connector{},
+		states:                  opts.States,
+		accounts:                opts.Accounts,
+		signupPolicy:            opts.SignupPolicy,
+		allowedEmails:           append([]string(nil), opts.AllowedEmails...),
+		allowedDomains:          append([]string(nil), opts.AllowedDomains...),
+		trustEmail:              map[string]bool{},
+		now:                     now,
+		log:                     logger,
+		sessions:                opts.Sessions,
+		sessionIdleLifetime:     idle,
+		sessionAbsoluteLifetime: absolute,
+		randRead:                randRead,
 	}
 	for _, cfg := range opts.Connectors {
 		if cfg.Type != "" && cfg.Type != "oidc" {
@@ -208,6 +246,9 @@ func (h *Handler) BeginSignIn(w http.ResponseWriter, r *http.Request, pending oa
 			return
 		}
 		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
+	if h.continueSession(w, r, pending) {
 		return
 	}
 	conn := h.connectors[h.order[0]]
@@ -370,6 +411,11 @@ func (h *Handler) serveCallback(w http.ResponseWriter, r *http.Request, conn Con
 	if authTime.IsZero() {
 		authTime = h.now()
 	}
+	if err := h.issueSession(w, r, user.ID, authTime); err != nil {
+		h.log.Printf("session create failed")
+		writeErrorPage(w, http.StatusBadRequest)
+		return
+	}
 	h.completer.CompleteAuthorization(w, r, pending, user.ID, authTime)
 }
 
@@ -444,6 +490,69 @@ func issuerPath(issuer string) string {
 		return ""
 	}
 	return path
+}
+
+func (h *Handler) continueSession(w http.ResponseWriter, r *http.Request, pending oauth.PendingAuthorization) bool {
+	if h.sessions == nil || h.completer == nil {
+		return false
+	}
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil || cookie.Value == "" {
+		return false
+	}
+	rec, err := h.sessions.UseSession(r.Context(), store.HashSessionID(cookie.Value), h.now(), h.sessionIdleLifetime, h.sessionAbsoluteLifetime)
+	if err != nil {
+		return false
+	}
+	authTime := rec.AuthTime
+	if authTime.IsZero() {
+		authTime = rec.CreatedAt
+	}
+	h.completer.CompleteAuthorization(w, r, pending, rec.UserID, authTime)
+	return true
+}
+
+func (h *Handler) issueSession(w http.ResponseWriter, r *http.Request, userID string, authTime time.Time) error {
+	if h.sessions == nil {
+		return nil
+	}
+	now := h.now()
+	if cookie, err := r.Cookie(sessionCookie); err == nil && cookie.Value != "" {
+		if err := h.sessions.RevokeSession(r.Context(), store.HashSessionID(cookie.Value), now); err != nil {
+			return err
+		}
+	}
+	id, err := randomSessionID(h.randRead)
+	if err != nil {
+		return err
+	}
+	if err := h.sessions.InsertSession(r.Context(), store.Session{
+		SessionHash: store.HashSessionID(id),
+		UserID:      userID,
+		CreatedAt:   now,
+		LastUsedAt:  now,
+		AuthTime:    authTime,
+	}); err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    id,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(h.sessionAbsoluteLifetime.Seconds()),
+	})
+	return nil
+}
+
+func randomSessionID(randRead func([]byte) (int, error)) (string, error) {
+	buf := make([]byte, sessionBytes)
+	if _, err := randRead(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func hashValue(value string) string {

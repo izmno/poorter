@@ -143,6 +143,12 @@ func TestLoadConfigDefaultAudienceAndTokenLifetime(t *testing.T) {
 	if cfg.RefreshAbsoluteLifetime != 90*24*time.Hour {
 		t.Fatalf("absolute lifetime = %s", cfg.RefreshAbsoluteLifetime)
 	}
+	if cfg.SessionIdleLifetime != 12*time.Hour {
+		t.Fatalf("session idle lifetime = %s", cfg.SessionIdleLifetime)
+	}
+	if cfg.SessionAbsoluteLifetime != 7*24*time.Hour {
+		t.Fatalf("session absolute lifetime = %s", cfg.SessionAbsoluteLifetime)
+	}
 }
 
 func TestLoadConfigReadsRefreshTokenLifetimes(t *testing.T) {
@@ -165,6 +171,46 @@ func TestLoadConfigReadsRefreshTokenLifetimes(t *testing.T) {
 	}
 	if cfg.RefreshAbsoluteLifetime != 48*time.Hour {
 		t.Fatalf("absolute lifetime = %s", cfg.RefreshAbsoluteLifetime)
+	}
+}
+
+func TestLoadConfigReadsSessionLifetimes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poorter.yaml")
+	content := "issuer: https://auth.example.com\nsession_idle_lifetime: 1h\nsession_absolute_lifetime: 24h\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path, func(name string) (string, bool) {
+		if name == "POORTER_TEST_SECRET" {
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SessionIdleLifetime != time.Hour {
+		t.Fatalf("session idle lifetime = %s", cfg.SessionIdleLifetime)
+	}
+	if cfg.SessionAbsoluteLifetime != 24*time.Hour {
+		t.Fatalf("session absolute lifetime = %s", cfg.SessionAbsoluteLifetime)
+	}
+}
+
+func TestLoadConfigRejectsSessionIdleLongerThanAbsolute(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poorter.yaml")
+	content := "issuer: https://auth.example.com\nsession_idle_lifetime: 48h\nsession_absolute_lifetime: 24h\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadConfig(path, func(name string) (string, bool) {
+		if name == "POORTER_TEST_SECRET" {
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
+		}
+		return "", false
+	})
+	if err == nil {
+		t.Fatal("session idle lifetime longer than absolute was accepted")
 	}
 }
 

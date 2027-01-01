@@ -97,6 +97,10 @@ type Config struct {
 	RefreshIdleLifetimeRaw     string
 	RefreshAbsoluteLifetime    time.Duration
 	RefreshAbsoluteLifetimeRaw string
+	SessionIdleLifetime        time.Duration
+	SessionIdleLifetimeRaw     string
+	SessionAbsoluteLifetime    time.Duration
+	SessionAbsoluteLifetimeRaw string
 	TokenRateLimit             int
 	TokenRateLimitSet          bool
 	Clients                    []Client
@@ -184,6 +188,8 @@ var rootFields = map[string]fieldSpec{
 	"access_token_lifetime":           {kind: kindString},
 	"refresh_token_idle_lifetime":     {kind: kindString},
 	"refresh_token_absolute_lifetime": {kind: kindString},
+	"session_idle_lifetime":           {kind: kindString},
+	"session_absolute_lifetime":       {kind: kindString},
 	"token_rate_limit":                {kind: kindInt},
 	"clients":                         {kind: kindMapList, fields: clientFields},
 	"connectors":                      {kind: kindMapList, fields: connectorFields},
@@ -618,6 +624,12 @@ func buildConfig(values map[string]any) *Config {
 	if v, ok := values["refresh_token_absolute_lifetime"].(string); ok {
 		cfg.RefreshAbsoluteLifetimeRaw = v
 	}
+	if v, ok := values["session_idle_lifetime"].(string); ok {
+		cfg.SessionIdleLifetimeRaw = v
+	}
+	if v, ok := values["session_absolute_lifetime"].(string); ok {
+		cfg.SessionAbsoluteLifetimeRaw = v
+	}
 	if v, ok := values["token_rate_limit"].(int); ok {
 		cfg.TokenRateLimit = v
 		cfg.TokenRateLimitSet = true
@@ -799,6 +811,19 @@ func validateTokenSettings(file string, cfg *Config) error {
 	}
 	cfg.RefreshIdleLifetime = idle
 	cfg.RefreshAbsoluteLifetime = absolute
+	sessionIdle, err := parseRefreshLifetime(cfg.SessionIdleLifetimeRaw, 12*time.Hour)
+	if err != nil {
+		return configErrorf(file, "invalid value for key %q", "session_idle_lifetime")
+	}
+	sessionAbsolute, err := parseRefreshLifetime(cfg.SessionAbsoluteLifetimeRaw, 7*24*time.Hour)
+	if err != nil {
+		return configErrorf(file, "invalid value for key %q", "session_absolute_lifetime")
+	}
+	if sessionIdle > sessionAbsolute {
+		return configErrorf(file, "invalid value for key %q", "session_idle_lifetime")
+	}
+	cfg.SessionIdleLifetime = sessionIdle
+	cfg.SessionAbsoluteLifetime = sessionAbsolute
 	return nil
 }
 

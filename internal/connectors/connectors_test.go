@@ -77,6 +77,7 @@ func startEnv(t *testing.T, driver string) *testEnv {
 		}},
 		States:       st,
 		Accounts:     st,
+		Sessions:     st,
 		SignupPolicy: "open",
 		Fetch:        fetcher,
 		Now:          clock.Now,

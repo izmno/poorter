@@ -192,13 +192,16 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 			})
 		}
 		built, err := connectors.New(connectors.Options{
-			Issuer:         cfg.Issuer,
-			Connectors:     list,
-			States:         db,
-			Accounts:       db,
-			SignupPolicy:   cfg.Signup.Policy,
-			AllowedEmails:  cfg.Signup.AllowedEmails,
-			AllowedDomains: cfg.Signup.AllowedDomains,
+			Issuer:                  cfg.Issuer,
+			Connectors:              list,
+			States:                  db,
+			Accounts:                db,
+			SignupPolicy:            cfg.Signup.Policy,
+			AllowedEmails:           cfg.Signup.AllowedEmails,
+			AllowedDomains:          cfg.Signup.AllowedDomains,
+			Sessions:                db,
+			SessionIdleLifetime:     cfg.SessionIdleLifetime,
+			SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
 		})
 		if err != nil {
 			return nil, err

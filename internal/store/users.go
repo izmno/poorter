@@ -198,6 +198,9 @@ func (s *SQLStore) DisableUser(ctx context.Context, id string, now time.Time) er
 			formatAuthorizationCodeTime(now), id, formatAuthorizationCodeTime(now)); err != nil {
 			return sanitizeError(fmt.Errorf("cannot revoke authorization code: %w", err), s.dsn)
 		}
+		if err := s.revokeUserSessionsTx(ctx, tx, id, now); err != nil {
+			return err
+		}
 		return nil
 	})
 }
