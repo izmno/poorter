@@ -600,6 +600,91 @@ func TestConsentPageRefusesFraming(t *testing.T) {
 	}
 }
 
+func TestConsentPageCSPAllowsStoredRedirectOrigin(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite, otherClient())
+	rec := env.complete(otherClient(), "xyz")
+	csp := rec.Header().Get("Content-Security-Policy")
+	want := "form-action 'self' https://app.example.com"
+	if !strings.Contains(csp, want) {
+		t.Fatalf("CSP = %q, want %q", csp, want)
+	}
+	if strings.Contains(csp, "evil.example.com") {
+		t.Fatalf("CSP used request input: %q", csp)
+	}
+	if rec.Header().Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("Referrer-Policy = %q", rec.Header().Get("Referrer-Policy"))
+	}
+}
+
+func TestConsentBrowserOriginNullApprovesAndDenies(t *testing.T) {
+	for _, driver := range []string{store.DriverSQLite, store.DriverMySQL} {
+		t.Run(driver, func(t *testing.T) {
+			env := startEnv(t, driver, otherClient())
+			page := env.complete(otherClient(), "xyz")
+			form := parseConsentForm(t, page.Body.String())
+			form.Set("decision", "approve")
+			approve := env.postConsent(form, nil, "null")
+			if approve.Code != http.StatusFound {
+				t.Fatalf("approve status = %d body %s", approve.Code, approve.Body.String())
+			}
+			if parseQuery(t, approve.Header().Get("Location")).Get("code") == "" {
+				t.Fatal("Origin null approve did not issue a code")
+			}
+
+			env2 := startEnv(t, driver, otherClient())
+			page2 := env2.complete(otherClient(), "xyz")
+			form2 := parseConsentForm(t, page2.Body.String())
+			form2.Set("decision", "deny")
+			deny := env2.postConsent(form2, nil, "null")
+			if deny.Code != http.StatusFound {
+				t.Fatalf("deny status = %d body %s", deny.Code, deny.Body.String())
+			}
+			parsed := parseQuery(t, deny.Header().Get("Location"))
+			if parsed.Get("error") != "access_denied" || parsed.Get("code") != "" {
+				t.Fatalf("deny location = %q", deny.Header().Get("Location"))
+			}
+		})
+	}
+}
+
+func TestConsentOriginNullStillRequiresCSRFAndSession(t *testing.T) {
+	env := startEnv(t, store.DriverSQLite, otherClient())
+	page := env.complete(otherClient(), "xyz")
+	form := parseConsentForm(t, page.Body.String())
+	form.Set("decision", "approve")
+	form.Set("csrf_token", "wrong")
+	assertConsentError(t, env.postConsent(form, nil, "null"))
+
+	form.Set("csrf_token", parseConsentForm(t, page.Body.String()).Get("csrf_token"))
+	post := httptest.NewRequest(http.MethodPost, "/consent", strings.NewReader(form.Encode()))
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	post.Header.Set("Origin", "null")
+	missing := httptest.NewRecorder()
+	env.handler.ServeHTTP(missing, post)
+	assertConsentError(t, missing)
+}
+
+func TestConsentRateLimiterEvictsOldestAddress(t *testing.T) {
+	limiter := newIPLimiter(1, time.Minute)
+	limiter.maxIPs = 2
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	if ok, _ := limiter.allow("192.0.2.1", now); !ok {
+		t.Fatal("first address was limited")
+	}
+	if ok, _ := limiter.allow("192.0.2.2", now); !ok {
+		t.Fatal("second address was limited")
+	}
+	if ok, _ := limiter.allow("192.0.2.3", now); !ok {
+		t.Fatal("third address was limited")
+	}
+	if len(limiter.hits) != 2 {
+		t.Fatalf("tracked addresses = %d, want 2", len(limiter.hits))
+	}
+	if _, ok := limiter.hits["192.0.2.1"]; ok {
+		t.Fatal("oldest address was not evicted")
+	}
+}
+
 func TestConsentCrossSiteOriginRefused(t *testing.T) {
 	env := startEnv(t, store.DriverSQLite, otherClient())
 	page := env.complete(otherClient(), "xyz")

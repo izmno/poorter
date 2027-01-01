@@ -42,7 +42,10 @@ var ErrConsentRequestDecided = errors.New("consent request already decided")
 // ErrConsentRequestExpired is returned when a request is past its lifetime.
 var ErrConsentRequestExpired = errors.New("consent request expired")
 
-const consentRequestColumns = `request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, auth_time, created_at, expires_at, decided_at`
+const (
+	consentRequestColumns = `request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, auth_time, created_at, expires_at, decided_at`
+	consentCleanupLimit   = 32
+)
 
 // HashConsentSecret returns the stored hash of a consent request id or CSRF token.
 func HashConsentSecret(value string) string {
@@ -63,6 +66,9 @@ func (s *SQLStore) InsertConsentRequest(ctx context.Context, rec ConsentRequest)
 	if rec.RedirectURIRequested {
 		redirectRequested = 1
 	}
+	if err := s.cleanupConsentRequests(ctx, rec.CreatedAt); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO poorter_consent_requests (
 		request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, auth_time, created_at, expires_at, decided_at
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
@@ -70,6 +76,22 @@ func (s *SQLStore) InsertConsentRequest(ctx context.Context, rec ConsentRequest)
 		formatAuthorizationCodeTime(rec.AuthTime), formatAuthorizationCodeTime(rec.CreatedAt), formatAuthorizationCodeTime(rec.ExpiresAt))
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot store consent request: %w", err), s.dsn)
+	}
+	return nil
+}
+
+func (s *SQLStore) cleanupConsentRequests(ctx context.Context, now time.Time) error {
+	stmt := `DELETE FROM poorter_consent_requests
+		WHERE request_hash IN (
+			SELECT request_hash FROM (
+				SELECT request_hash FROM poorter_consent_requests
+				WHERE decided_at IS NOT NULL OR expires_at <= ?
+				LIMIT ?
+			) AS stale_consent_requests
+		)`
+	_, err := s.db.ExecContext(ctx, stmt, formatAuthorizationCodeTime(now.UTC()), consentCleanupLimit)
+	if err != nil {
+		return sanitizeError(fmt.Errorf("cannot clean consent requests: %w", err), s.dsn)
 	}
 	return nil
 }

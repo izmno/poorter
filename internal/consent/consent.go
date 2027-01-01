@@ -29,6 +29,7 @@ const (
 	secretBytes     = 32
 	maxBodyBytes    = 8 << 10
 	defaultRate     = 60
+	maxTrackedIPs   = 4096
 
 	pageCSP = "default-src 'none'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
@@ -277,6 +278,10 @@ func (h *Handler) StartConsent(w http.ResponseWriter, r *http.Request, pending o
 	}
 	now := h.now()
 	resource := firstResource(pending.Resources)
+	if _, ok := redirectOrigin(pending.RedirectURI); !ok {
+		writeErrorPage(w)
+		return
+	}
 	if h.requests == nil || h.requests.InsertConsentRequest(r.Context(), store.ConsentRequest{
 		RequestHash:          store.HashConsentSecret(requestID),
 		CSRFHash:             store.HashConsentSecret(csrf),
@@ -296,6 +301,10 @@ func (h *Handler) StartConsent(w http.ResponseWriter, r *http.Request, pending o
 		CreatedAt:            now,
 		ExpiresAt:            now.Add(requestLifetime),
 	}) != nil {
+		writeErrorPage(w)
+		return
+	}
+	if !setConsentPageHeaders(w, pending.RedirectURI) {
 		writeErrorPage(w)
 		return
 	}
@@ -417,7 +426,7 @@ func (h *Handler) requireSession(r *http.Request, subject string) (store.Session
 
 func (h *Handler) originAllowed(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
+	if origin == "" || origin == "null" {
 		return true
 	}
 	want, err := url.Parse(h.issuer)
@@ -525,6 +534,43 @@ func setConsentHeaders(w http.ResponseWriter) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 }
 
+func setConsentPageHeaders(w http.ResponseWriter, redirectURI string) bool {
+	csp, ok := consentPageCSP(redirectURI)
+	if !ok {
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", csp)
+	w.Header().Set("Referrer-Policy", "same-origin")
+	return true
+}
+
+func consentPageCSP(redirectURI string) (string, bool) {
+	origin, ok := redirectOrigin(redirectURI)
+	if !ok {
+		return "", false
+	}
+	return "default-src 'none'; script-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' " + origin, true
+}
+
+func redirectOrigin(redirectURI string) (string, bool) {
+	if clients.ValidateRedirectURI(redirectURI) != nil {
+		return "", false
+	}
+	u, err := url.Parse(redirectURI)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	origin := u.Scheme + "://" + u.Host
+	if strings.ContainsAny(origin, " \t\r\n;'\"") {
+		return "", false
+	}
+	return origin, true
+}
+
 func issuerPath(issuer string) string {
 	u, err := url.Parse(issuer)
 	if err != nil {
@@ -557,11 +603,18 @@ type ipLimiter struct {
 	mu     sync.Mutex
 	limit  int
 	window time.Duration
+	maxIPs int
 	hits   map[string][]time.Time
+	order  []string
 }
 
 func newIPLimiter(limit int, window time.Duration) *ipLimiter {
-	return &ipLimiter{limit: limit, window: window, hits: map[string][]time.Time{}}
+	return &ipLimiter{
+		limit:  limit,
+		window: window,
+		maxIPs: maxTrackedIPs,
+		hits:   map[string][]time.Time{},
+	}
 }
 
 func (l *ipLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
@@ -580,6 +633,9 @@ func (l *ipLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 			kept = append(kept, hit)
 		}
 	}
+	if _, seen := l.hits[ip]; !seen {
+		l.rememberLocked(ip)
+	}
 	if len(kept) >= l.limit {
 		l.hits[ip] = kept
 		retry := l.window - now.Sub(kept[0])
@@ -589,5 +645,27 @@ func (l *ipLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
 		return false, retry
 	}
 	l.hits[ip] = append(kept, now)
+	if len(l.hits) > l.maxIPs {
+		l.evictOldestLocked()
+	}
 	return true, 0
+}
+
+func (l *ipLimiter) rememberLocked(ip string) {
+	l.order = append(l.order, ip)
+	for len(l.hits) >= l.maxIPs && len(l.order) > 0 {
+		l.evictOldestLocked()
+	}
+}
+
+func (l *ipLimiter) evictOldestLocked() {
+	for len(l.order) > 0 {
+		oldest := l.order[0]
+		l.order = l.order[1:]
+		if _, ok := l.hits[oldest]; !ok {
+			continue
+		}
+		delete(l.hits, oldest)
+		return
+	}
 }

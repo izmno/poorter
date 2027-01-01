@@ -144,6 +144,38 @@ func TestConsentRequestMigrationCreatesPrefixedTable(t *testing.T) {
 	}
 }
 
+func TestInsertConsentRequestCleansExpiredAndDecidedRows(t *testing.T) {
+	for _, tc := range suiteTargets(t) {
+		t.Run(tc.driver, func(t *testing.T) {
+			st := migratedUserStore(t, tc.driver, tc.dsn)
+			now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+			expired := sampleConsent("expired-row", "csrf", now.Add(-11*time.Minute))
+			expired.ExpiresAt = now.Add(-time.Minute)
+			if err := st.InsertConsentRequest(context.Background(), expired); err != nil {
+				t.Fatal(err)
+			}
+			decided := sampleConsent("decided-row", "csrf", now)
+			if err := st.InsertConsentRequest(context.Background(), decided); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.ConsumeConsentRequest(context.Background(), decided.RequestHash, now); err != nil {
+				t.Fatal(err)
+			}
+			live := sampleConsent("live-row", "csrf", now)
+			if err := st.InsertConsentRequest(context.Background(), live); err != nil {
+				t.Fatal(err)
+			}
+			listed, err := st.ListConsentRequests(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(listed) != 1 || listed[0].RequestHash != live.RequestHash {
+				t.Fatalf("remaining = %+v, want only the live request", listed)
+			}
+		})
+	}
+}
+
 func sampleConsent(plainID, csrf string, now time.Time) ConsentRequest {
 	return ConsentRequest{
 		RequestHash:    HashConsentSecret(plainID),
