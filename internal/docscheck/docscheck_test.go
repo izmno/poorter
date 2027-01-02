@@ -2,6 +2,7 @@ package docscheck
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,7 +55,7 @@ func TestREADMELinksTheOtherDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"SECURITY.md", "CONTRIBUTING.md", "LICENSE", "docs/adr/README.md"}
+	want := []string{"SECURITY.md", "CONTRIBUTING.md", "LICENSE", "docs/adr/README.md", "docs/config.md", "docs/mcp-clients.md"}
 	links := RelativeLinks(text)
 	for _, target := range want {
 		found := false
@@ -237,5 +238,89 @@ func TestLicenceFileIsMIT(t *testing.T) {
 	}
 	if !strings.HasPrefix(text, "MIT License\n") {
 		t.Fatal("LICENSE is not the MIT licence text")
+	}
+}
+
+func TestMCPClientGuideExistsAndIsLinked(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "docs", "mcp-clients.md")); err != nil {
+		t.Fatalf("docs/mcp-clients.md: %v", err)
+	}
+	readme, err := ReadFile(root, "README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, link := range RelativeLinks(readme) {
+		if link == "docs/mcp-clients.md" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("README.md does not link to docs/mcp-clients.md")
+	}
+}
+
+func TestMCPClientGuideContent(t *testing.T) {
+	text, err := ReadFile(repoRoot(t), filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := MCPClientGuideProblems(text); len(problems) > 0 {
+		t.Fatalf("docs/mcp-clients.md problems: %v", problems)
+	}
+}
+
+func TestMCPClientGuideRejectsMissingRequiredContent(t *testing.T) {
+	if problems := MCPClientGuideProblems("A short note."); len(problems) == 0 {
+		t.Fatal("incomplete MCP client guide was accepted")
+	}
+	unmarked := "| Client | `client_id` used | Redirect URIs | DCR body |\n| --- | --- | --- | --- |\n| Example | https://client.example.com/oauth.json | https://client.example.com/callback | {} |\n"
+	if problems := observedClientTableProblems(unmarked); len(problems) == 0 {
+		t.Fatal("table row without the not yet observed marker was accepted")
+	}
+}
+
+func TestMCPClientGuideConfigExamplesPassCheckConfig(t *testing.T) {
+	root := repoRoot(t)
+	text, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	examples := YAMLExamples(text)
+	if len(examples) == 0 {
+		t.Fatal("docs/mcp-clients.md has no YAML config examples")
+	}
+	bin := filepath.Join(t.TempDir(), "poorter")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/poorter")
+	build.Dir = root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build poorter: %v\n%s", err, out)
+	}
+	for i, example := range examples {
+		path := filepath.Join(t.TempDir(), "example.yaml")
+		if err := os.WriteFile(path, []byte(example), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "check-config", "--config", path)
+		cmd.Env = append(os.Environ(), "POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Errorf("config example %d failed check-config: %v\n%s\n%s", i+1, err, example, out)
+		}
+	}
+}
+
+func TestMCPClientGuideHostsArePlaceholders(t *testing.T) {
+	text, err := ReadFile(repoRoot(t), filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bad := DisallowedHosts(text); len(bad) > 0 {
+		t.Fatalf("docs/mcp-clients.md has hosts outside the placeholder policy: %v", bad)
+	}
+	if found := PrivateReferences(text); len(found) > 0 {
+		t.Fatalf("docs/mcp-clients.md contains private references: %v", found)
 	}
 }

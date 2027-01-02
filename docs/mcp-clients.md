@@ -1,0 +1,116 @@
+# MCP client sign-in
+
+This guide describes how an MCP client signs in to Poorter. Examples use placeholder hosts such as `https://mcp.example.com`. Validate every config example with `poorter check-config`.
+
+An MCP client uses the authorization code grant with PKCE `S256`. Discovery is published at `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration`. Metadata lists `client_id_metadata_document_supported` as true. Authorization responses include the `iss` parameter.
+
+## Client resolution order
+
+Poorter resolves a client in this order: static, then CIMD, then DCR.
+
+A `client_id` that is not an HTTPS URL is looked up as a static client first. If no static client matches, Poorter looks up a dynamically registered client.
+
+A `client_id` that is an HTTPS URL is a CIMD client identifier. Static client identifiers cannot be HTTPS URLs. CIMD resolution does not fall through to DCR.
+
+Static clients are listed by the operator and are pre-approved. CIMD clients and registered clients are never pre-approved.
+
+## Static clients
+
+```yaml
+issuer: https://auth.example.com
+clients:
+  - client_id: mcp-inspector
+    redirect_uris:
+      - https://client.example.com/callback
+keys:
+  master_key_env: POORTER_MASTER_KEY
+```
+
+A static client receives an authorization code without a consent page after sign-in. Redirect URI matching is exact, except that the port of a loopback `http` URI is ignored.
+
+## CIMD client identifiers
+
+A CIMD `client_id` is an HTTPS URL with a path. The URL must not contain userinfo or a fragment. Poorter fetches the document and requires the document `client_id` to equal the fetched URL. The document must list at least one redirect URI.
+
+When `cimd.mode` is omitted, the mode is `allowlist`. In `allowlist` mode a CIMD URL is accepted only when it exactly equals an allowlist `url`. A redirect URI is accepted only when it is listed for that entry and listed in the fetched document.
+
+To allowlist a CIMD URL with its redirect URIs:
+
+```yaml
+issuer: https://auth.example.com
+cimd:
+  mode: allowlist
+  allowlist:
+    - url: https://client.example.com/oauth.json
+      redirect_uris:
+        - https://client.example.com/callback
+keys:
+  master_key_env: POORTER_MASTER_KEY
+```
+
+In `pattern` mode the host of the CIMD URL must match one `cimd.patterns` entry. `*.example.com` matches `client.example.com`. A bare `*` pattern is refused. `cimd.mode: open` is refused.
+
+## Dynamic client registration
+
+Dynamic client registration is a legacy registration method. `dcr.enabled` defaults to `false`. An operator enables dynamic client registration by setting `dcr.enabled: true`. When `dcr.enabled` is `false` or omitted, `POST /register` answers 404, no registration is stored, and metadata does not list `registration_endpoint`.
+
+When registration is enabled, `POST /register` accepts a JSON body for a public client. The response contains a new `client_id` and never includes a `client_secret`. Redirect URIs must be exact entries of `dcr.redirect_uri_allowlist`, or loopback `http` URIs. Each URI must use `https` or loopback `http`, and must not contain a fragment or a wildcard.
+
+To configure the DCR redirect allowlist:
+
+```yaml
+issuer: https://auth.example.com
+dcr:
+  enabled: true
+  redirect_uri_allowlist:
+    - https://client.example.com/callback
+keys:
+  master_key_env: POORTER_MASTER_KEY
+```
+
+Registered clients are never pre-approved, so every sign-in shows the consent page. Unused registrations expire after `dcr.unused_expiry`, which defaults to 30 days.
+
+## Consent page
+
+After sign-in, an operator-listed static client skips the consent page. Any other client, including a CIMD client or a registered client, sees a consent page.
+
+The consent page shows:
+
+- the client name
+- the requested scopes
+- the resource, when the request named one
+- the host of the redirect URI
+- for a CIMD client, the host of the `client_id`
+- a note that the client name is self-asserted
+
+For a registered client whose `client_id` is not a URL, the page shows the host of the redirect URI and does not present the `client_id` as a host.
+
+The page is submitted with `POST /consent`. Approving redirects to the client with a code. Denying redirects with `error=access_denied`.
+
+Consent is not remembered: the same user sees the page again on the next authorization. When a user approves a CIMD client, Poorter stores a fingerprint of that client's `redirect_uris` and key material. If that fingerprint later differs from the current document, consent is shown again.
+
+## Tokens, resource indicators, and revocation
+
+`access_token_lifetime` defaults to `10m`. Values shorter than `1m` or longer than `10m` are refused.
+
+`refresh_token_idle_lifetime` defaults to `336h` (14 days). `refresh_token_absolute_lifetime` defaults to `2160h` (90 days). A refresh token is issued when the granted scope includes `offline_access` and the client allows the `refresh_token` grant. Refresh tokens rotate on use.
+
+```yaml
+issuer: https://auth.example.com
+allowed_resources:
+  - https://mcp.example.com/mcp
+keys:
+  master_key_env: POORTER_MASTER_KEY
+```
+
+`allowed_resources` lists resource indicators that `/authorize` and `/token` may accept. A request `resource` must match a listed value exactly. An unlisted or mismatched `resource` is refused with `invalid_target`. When the list is omitted or empty, every `resource` is refused. A listed `resource` becomes the access-token audience. A request without `resource` keeps the default audience.
+
+`POST /revoke` revokes a refresh token or an access token that belongs to the authenticated client. Revoking either token revokes the grant, including the related access tokens and refresh tokens. An unknown token, or a token that belongs to another client, still answers 200 and does not revoke that other grant. A missing `token` parameter is refused with `invalid_request`.
+
+## Recorded client behaviour
+
+No manual MCP client test has been recorded. The table below is unverified. Every observation is marked not yet observed. Do not treat these cells as measured `client_id` values, redirect URIs, or DCR bodies.
+
+| Client | `client_id` used | Redirect URIs | DCR body |
+| --- | --- | --- | --- |
+| Manual MCP client test | not yet observed | not yet observed | not yet observed |

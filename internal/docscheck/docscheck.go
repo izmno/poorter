@@ -17,6 +17,8 @@ var (
 	mailtoLink = regexp.MustCompile(`(?i)mailto:`)
 	heading    = regexp.MustCompile(`(?m)^#{1,6}\s+(.+?)\s*$`)
 	adrFile    = regexp.MustCompile(`^[0-9]{4}-.+\.md$`)
+	yamlFence  = regexp.MustCompile("(?s)```yaml\\n(.*?)```")
+	mdTableRow = regexp.MustCompile(`(?m)^\|(.+)\|$`)
 )
 
 // ChangeDocs returns the documentation files maintained with the project docs.
@@ -27,6 +29,7 @@ func ChangeDocs() []string {
 		"CONTRIBUTING.md",
 		filepath.Join("docs", "adr", "README.md"),
 		filepath.Join("docs", "adr", "template.md"),
+		filepath.Join("docs", "mcp-clients.md"),
 	}
 }
 
@@ -261,6 +264,137 @@ func SecurityPolicyProblems(text string) []string {
 	}
 	if HasMailto(text) {
 		problems = append(problems, "mailto link")
+	}
+	return problems
+}
+
+// YAMLExamples returns fenced YAML blocks from Markdown text.
+func YAMLExamples(text string) []string {
+	matches := yamlFence.FindAllStringSubmatch(text, -1)
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, strings.TrimSpace(m[1])+"\n")
+	}
+	return out
+}
+
+// MarkdownTables returns Markdown tables as rows of cells.
+func MarkdownTables(text string) [][][]string {
+	lines := strings.Split(text, "\n")
+	var tables [][][]string
+	var current [][]string
+	flush := func() {
+		if len(current) > 0 {
+			tables = append(tables, current)
+			current = nil
+		}
+	}
+	for _, line := range lines {
+		m := mdTableRow.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			flush()
+			continue
+		}
+		cells := splitTableCells(m[1])
+		if isTableSeparator(cells) {
+			continue
+		}
+		current = append(current, cells)
+	}
+	flush()
+	return tables
+}
+
+func splitTableCells(row string) []string {
+	parts := strings.Split(row, "|")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		out = append(out, strings.TrimSpace(part))
+	}
+	return out
+}
+
+func isTableSeparator(cells []string) bool {
+	if len(cells) == 0 {
+		return false
+	}
+	for _, cell := range cells {
+		trim := strings.Trim(cell, ":- ")
+		if trim != "" {
+			return false
+		}
+		if !strings.Contains(cell, "-") {
+			return false
+		}
+	}
+	return true
+}
+
+// MCPClientGuideProblems reports missing required MCP client guide content.
+func MCPClientGuideProblems(text string) []string {
+	var problems []string
+	if !ContainsFold(text, "static, then CIMD, then DCR") {
+		problems = append(problems, "missing resolution order static, then CIMD, then DCR")
+	}
+	if !strings.Contains(text, "cimd:") || !strings.Contains(text, "allowlist:") || !strings.Contains(text, "url:") || !strings.Contains(text, "redirect_uris:") {
+		problems = append(problems, "missing CIMD allowlist example with a URL and redirect URIs")
+	}
+	if !strings.Contains(text, "dcr:") || !strings.Contains(text, "redirect_uri_allowlist:") {
+		problems = append(problems, "missing DCR redirect allowlist example")
+	}
+	if !ContainsFold(text, "dcr.enabled") || !strings.Contains(text, "false") {
+		problems = append(problems, "missing statement that DCR is off by default")
+	}
+	for _, needle := range []string{"client name", "host", "self-asserted"} {
+		if !ContainsFold(text, needle) {
+			problems = append(problems, "consent page description missing "+needle)
+		}
+	}
+	if !ContainsFold(text, "Consent is not remembered") {
+		problems = append(problems, "missing statement that consent is not remembered")
+	}
+	if !strings.Contains(text, "10m") || !strings.Contains(text, "336h") || !strings.Contains(text, "2160h") {
+		problems = append(problems, "missing token lifetimes")
+	}
+	if !ContainsFold(text, "resource") || !strings.Contains(text, "invalid_target") {
+		problems = append(problems, "missing resource indicator behaviour")
+	}
+	if !strings.Contains(text, "/revoke") {
+		problems = append(problems, "missing revocation behaviour")
+	}
+	if tableProblems := observedClientTableProblems(text); len(tableProblems) > 0 {
+		problems = append(problems, tableProblems...)
+	}
+	return problems
+}
+
+func observedClientTableProblems(text string) []string {
+	var problems []string
+	var table [][]string
+	for _, candidate := range MarkdownTables(text) {
+		if len(candidate) == 0 {
+			continue
+		}
+		header := strings.ToLower(strings.Join(candidate[0], " "))
+		if strings.Contains(header, "client_id") && strings.Contains(header, "redirect") && strings.Contains(header, "dcr") {
+			table = candidate
+			break
+		}
+	}
+	if table == nil {
+		return []string{"missing observed client behaviour table with client_id, redirect URIs and DCR body columns"}
+	}
+	if len(table) < 2 {
+		problems = append(problems, "observed client behaviour table has no rows")
+	}
+	for i, row := range table[1:] {
+		joined := strings.ToLower(strings.Join(row, " "))
+		if !strings.Contains(joined, "not yet observed") {
+			problems = append(problems, fmt.Sprintf("table row %d is not marked not yet observed", i+1))
+		}
+	}
+	if !ContainsFold(text, "unverified") {
+		problems = append(problems, "recorded client behaviour is not marked unverified")
 	}
 	return problems
 }
