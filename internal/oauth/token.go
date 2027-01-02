@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -22,12 +21,11 @@ import (
 )
 
 const (
-	maxTokenBodyBytes = 64 << 10
-	pkceVerifierMin   = 43
-	pkceVerifierMax   = 128
-	tokenJSONType     = "application/json"
-	accessTokenTyp    = "at+jwt"
-	idTokenTyp        = "JWT"
+	pkceVerifierMin = 43
+	pkceVerifierMax = 128
+	tokenJSONType   = "application/json"
+	accessTokenTyp  = "at+jwt"
+	idTokenTyp      = "JWT"
 )
 
 type tokenSuccessBody struct {
@@ -58,12 +56,9 @@ func (h *Handler) serveToken(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
 		return
 	}
-	if ok, retry := h.limiter.allow(clientIP(r.RemoteAddr), h.now()); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())))
-		writeTokenError(w, http.StatusTooManyRequests, "temporarily_unavailable", false)
+	if !h.allowToken(w, r) {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTokenBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return

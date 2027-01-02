@@ -184,7 +184,13 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		AccessTokenLifetime:     cfg.AccessTokenLifetime,
 		RefreshIdleLifetime:     cfg.RefreshIdleLifetime,
 		RefreshAbsoluteLifetime: cfg.RefreshAbsoluteLifetime,
-		TokenRateLimit:          cfg.TokenRateLimit,
+		TokenRateLimit:          cfg.Limits.Rate.Token,
+		AuthorizeRateLimit:      cfg.Limits.Rate.Authorize,
+		RevokeRateLimit:         cfg.Limits.Rate.Revoke,
+		AuthorizeBodyLimit:      int64(cfg.Limits.Body.Authorize),
+		TokenBodyLimit:          int64(cfg.Limits.Body.Token),
+		RevokeBodyLimit:         int64(cfg.Limits.Body.Revoke),
+		TrustedProxies:          cfg.TrustedProxies,
 		Refresh:                 db,
 		OnRefreshReuse:          metrics.IncRefreshReuseDetections,
 		Sessions:                db,
@@ -200,6 +206,9 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Fingerprints:            db,
 		SessionIdleLifetime:     cfg.SessionIdleLifetime,
 		SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
+		RateLimit:               cfg.Limits.Rate.Consent,
+		BodyLimit:               int64(cfg.Limits.Body.Consent),
+		TrustedProxies:          cfg.TrustedProxies,
 	})
 	oauthOpts.StartConsent = consentHandler.StartConsent
 	var connHandler *connectors.Handler
@@ -230,6 +239,9 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 			Sessions:                db,
 			SessionIdleLifetime:     cfg.SessionIdleLifetime,
 			SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
+			RateLimit:               cfg.Limits.Rate.Callback,
+			BodyLimit:               int64(cfg.Limits.Body.Callback),
+			TrustedProxies:          cfg.TrustedProxies,
 		})
 		if err != nil {
 			return nil, nil, err

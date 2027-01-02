@@ -409,12 +409,13 @@ func testHandlerAt(t *testing.T, driver string, signIn bool, now func() time.Tim
 		t.Fatal(err)
 	}
 	opts := Options{
-		Issuer:           testIssuer,
-		Audience:         "https://api.example.com",
-		AllowedResources: testAllowedResources,
-		Clients:          resolver,
-		Codes:            st,
-		Now:              now,
+		Issuer:             testIssuer,
+		Audience:           "https://api.example.com",
+		AllowedResources:   testAllowedResources,
+		Clients:            resolver,
+		Codes:              st,
+		Now:                now,
+		AuthorizeRateLimit: 10000,
 	}
 	if signIn {
 		opts.SignIn = func(context.Context, *http.Request) (SignInResult, error) {
@@ -435,7 +436,7 @@ func testHandlerWithClients(t *testing.T, list []clients.Client, signIn bool) *H
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts := Options{Issuer: testIssuer, AllowedResources: testAllowedResources, Clients: resolver, Codes: st}
+	opts := Options{Issuer: testIssuer, AllowedResources: testAllowedResources, Clients: resolver, Codes: st, AuthorizeRateLimit: 10000}
 	if signIn {
 		opts.SignIn = func(context.Context, *http.Request) (SignInResult, error) {
 			return SignInResult{Subject: "user-1"}, nil

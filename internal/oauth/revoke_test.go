@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/izmno/poorter/internal/clients"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
 )
@@ -551,7 +552,7 @@ func TestRevokeRateLimitAndMethod(t *testing.T) {
 		t.Fatalf("GET Cache-Control = %q", get.Header().Get("Cache-Control"))
 	}
 
-	env.handler.limiter = newIPLimiter(1, time.Minute)
+	env.handler.revokeGate.Limiter = limit.NewLimiter(1, time.Minute)
 	assertRevokeOK(t, env.revoke(t, revokeForm("unknown-value", testClientID, "")))
 	limited := env.revoke(t, revokeForm("unknown-value", testClientID, ""))
 	if limited.Code != http.StatusTooManyRequests {

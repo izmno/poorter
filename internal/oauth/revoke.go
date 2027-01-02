@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/store"
@@ -17,12 +16,9 @@ func (h *Handler) serveRevoke(w http.ResponseWriter, r *http.Request) {
 		writeTokenError(w, http.StatusMethodNotAllowed, "invalid_request", false)
 		return
 	}
-	if ok, retry := h.limiter.allow(clientIP(r.RemoteAddr), h.now()); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())))
-		writeTokenError(w, http.StatusTooManyRequests, "temporarily_unavailable", false)
+	if !h.allowRevoke(w, r) {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxTokenBodyBytes)
 	if err := r.ParseForm(); err != nil {
 		writeTokenError(w, http.StatusBadRequest, "invalid_request", false)
 		return
