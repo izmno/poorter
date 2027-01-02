@@ -39,7 +39,10 @@ type ConsentPage struct {
 	Title         string
 	ClientName    string
 	ClientID      string
+	ClientIDHost  string
 	RedirectURI   string
+	RedirectHost  string
+	SelfAsserted  bool
 	Scope         string
 	Resource      string
 	CodeChallenge string

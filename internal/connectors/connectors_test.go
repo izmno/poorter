@@ -99,12 +99,13 @@ func startEnv(t *testing.T, driver string) *testEnv {
 		t.Fatal(err)
 	}
 	consentHandler := consent.New(consent.Options{
-		Issuer:   testIssuer,
-		Requests: st,
-		Sessions: st,
-		Users:    st,
-		Clients:  resolver,
-		Now:      clock.Now,
+		Issuer:       testIssuer,
+		Requests:     st,
+		Sessions:     st,
+		Users:        st,
+		Clients:      resolver,
+		Fingerprints: st,
+		Now:          clock.Now,
 	})
 	oauthHandler := oauth.New(oauth.Options{
 		Issuer:             testIssuer,
@@ -783,12 +784,13 @@ func consentMux(t *testing.T, env *testEnv, client clients.Client) http.Handler 
 	t.Helper()
 	resolver := fixedResolver{client: client}
 	consentHandler := consent.New(consent.Options{
-		Issuer:   testIssuer,
-		Requests: env.store,
-		Sessions: env.store,
-		Users:    env.store,
-		Clients:  resolver,
-		Now:      env.clock.Now,
+		Issuer:       testIssuer,
+		Requests:     env.store,
+		Sessions:     env.store,
+		Users:        env.store,
+		Clients:      resolver,
+		Fingerprints: env.store,
+		Now:          env.clock.Now,
 	})
 	oauthHandler := oauth.New(oauth.Options{
 		Issuer:             testIssuer,

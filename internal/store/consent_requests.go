@@ -27,6 +27,7 @@ type ConsentRequest struct {
 	Scope                string
 	Nonce                string
 	RedirectURIRequested bool
+	Fingerprint          string
 	AuthTime             time.Time
 	CreatedAt            time.Time
 	ExpiresAt            time.Time
@@ -43,7 +44,7 @@ var ErrConsentRequestDecided = errors.New("consent request already decided")
 var ErrConsentRequestExpired = errors.New("consent request expired")
 
 const (
-	consentRequestColumns = `request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, auth_time, created_at, expires_at, decided_at`
+	consentRequestColumns = `request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, fingerprint, auth_time, created_at, expires_at, decided_at`
 	consentCleanupLimit   = 32
 )
 
@@ -70,9 +71,9 @@ func (s *SQLStore) InsertConsentRequest(ctx context.Context, rec ConsentRequest)
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO poorter_consent_requests (
-		request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, auth_time, created_at, expires_at, decided_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-		rec.RequestHash, rec.CSRFHash, rec.SessionHash, rec.UserID, rec.ClientID, rec.ClientName, rec.RedirectURI, rec.ClientState, hasState, rec.CodeChallenge, rec.Resource, rec.Scope, rec.Nonce, redirectRequested,
+		request_hash, csrf_hash, session_hash, user_id, client_id, client_name, redirect_uri, client_state, has_client_state, code_challenge, resource, scope, nonce, redirect_uri_requested, fingerprint, auth_time, created_at, expires_at, decided_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		rec.RequestHash, rec.CSRFHash, rec.SessionHash, rec.UserID, rec.ClientID, rec.ClientName, rec.RedirectURI, rec.ClientState, hasState, rec.CodeChallenge, rec.Resource, rec.Scope, rec.Nonce, redirectRequested, rec.Fingerprint,
 		formatAuthorizationCodeTime(rec.AuthTime), formatAuthorizationCodeTime(rec.CreatedAt), formatAuthorizationCodeTime(rec.ExpiresAt))
 	if err != nil {
 		return sanitizeError(fmt.Errorf("cannot store consent request: %w", err), s.dsn)
@@ -219,7 +220,7 @@ func scanConsentRequest(row userScanner) (ConsentRequest, error) {
 		expires           string
 		decided           sql.NullString
 	)
-	if err := row.Scan(&rec.RequestHash, &rec.CSRFHash, &rec.SessionHash, &rec.UserID, &rec.ClientID, &rec.ClientName, &rec.RedirectURI, &rec.ClientState, &hasState, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.Nonce, &redirectRequested, &auth, &created, &expires, &decided); err != nil {
+	if err := row.Scan(&rec.RequestHash, &rec.CSRFHash, &rec.SessionHash, &rec.UserID, &rec.ClientID, &rec.ClientName, &rec.RedirectURI, &rec.ClientState, &hasState, &rec.CodeChallenge, &rec.Resource, &rec.Scope, &rec.Nonce, &redirectRequested, &rec.Fingerprint, &auth, &created, &expires, &decided); err != nil {
 		return ConsentRequest{}, err
 	}
 	rec.HasClientState = hasState != 0

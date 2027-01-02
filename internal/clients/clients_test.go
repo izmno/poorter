@@ -123,6 +123,34 @@ func TestRedirectURIFragmentRefused(t *testing.T) {
 	}
 }
 
+func TestRedirectURIHostMustMatchCIMDHostRules(t *testing.T) {
+	if err := ValidateRedirectURI("https://xn--exmple-cua.com/cb"); err != nil {
+		t.Fatalf("punycode redirect URI was refused: %v", err)
+	}
+	refused := []string{
+		"https://exämple.com/cb",
+		"https://app.example.com./cb",
+		"https://user:pass@app.example.com/cb",
+	}
+	for _, uri := range refused {
+		if err := ValidateRedirectURI(uri); err == nil {
+			t.Fatalf("redirect URI %q was accepted", uri)
+		}
+	}
+}
+
+func TestValidateStaticRefusesUnicodeAndTrailingDotRedirect(t *testing.T) {
+	for _, uri := range []string{"https://exämple.com/cb", "https://app.example.com./cb"} {
+		err := ValidateStatic([]Client{{
+			ID:           "web-app",
+			RedirectURIs: []string{uri},
+		}})
+		if err == nil {
+			t.Fatalf("static client redirect URI %q was accepted", uri)
+		}
+	}
+}
+
 func TestConfidentialClientRequiresSecretReference(t *testing.T) {
 	err := ValidateStatic([]Client{{
 		ID:           "api",
