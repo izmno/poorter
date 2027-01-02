@@ -122,6 +122,17 @@ func TestDCR05RedirectURIPolicy(t *testing.T) {
 			if wild.Code != http.StatusBadRequest || decodeRegister(t, wild)["error"] != "invalid_redirect_uri" {
 				t.Fatalf("wildcard status = %d body %s", wild.Code, wild.Body.String())
 			}
+			for _, uri := range []string{"https://exämple.com/cb", "https://app.example.com./cb"} {
+				bad := env.post(`{"redirect_uris":["` + uri + `"],"token_endpoint_auth_method":"none"}`)
+				if bad.Code != http.StatusBadRequest || decodeRegister(t, bad)["error"] != "invalid_redirect_uri" {
+					t.Fatalf("%s status = %d body %s", uri, bad.Code, bad.Body.String())
+				}
+			}
+			puny := startDCREnv(t, driver, DCRPolicy{RedirectURIAllowlist: []string{"https://xn--exmple-cua.com/cb"}})
+			okPuny := puny.post(`{"redirect_uris":["https://xn--exmple-cua.com/cb"],"token_endpoint_auth_method":"none"}`)
+			if okPuny.Code != http.StatusCreated {
+				t.Fatalf("punycode status = %d body %s", okPuny.Code, okPuny.Body.String())
+			}
 		})
 	}
 }

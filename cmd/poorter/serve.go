@@ -197,6 +197,7 @@ func protocolHandler(cfg *Config, db *store.SQLStore, metrics *Metrics) (http.Ha
 		Sessions:                db,
 		Users:                   db,
 		Clients:                 resolver,
+		Fingerprints:            db,
 		SessionIdleLifetime:     cfg.SessionIdleLifetime,
 		SessionAbsoluteLifetime: cfg.SessionAbsoluteLifetime,
 	})

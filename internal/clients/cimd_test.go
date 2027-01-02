@@ -145,6 +145,24 @@ func TestCIMD03PublicClientsOnly(t *testing.T) {
 	}
 }
 
+func TestCIMDDocumentRefusesUnicodeAndTrailingDotRedirect(t *testing.T) {
+	for _, redirect := range []string{"https://exämple.com/cb", "https://client.example.com./cb"} {
+		env := startCIMDEnv(t)
+		id := env.docURL("/oauth.json")
+		env.handler.setBody(env.validDoc(id, redirect))
+		res := env.resolverFor(Policy{
+			Mode: ModeAllowlist,
+			Allowlist: []AllowlistEntry{{
+				URL:          id,
+				RedirectURIs: []string{"https://client.example.com/cb"},
+			}},
+		})
+		if _, err := res.Resolve(context.Background(), id); err == nil {
+			t.Fatalf("document redirect URI %q was accepted", redirect)
+		}
+	}
+}
+
 func TestCIMD04MixedGrantAndResponseTypes(t *testing.T) {
 	env := startCIMDEnv(t)
 	id := env.docURL("/oauth.json")

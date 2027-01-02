@@ -1,5 +1,8 @@
 {{define "consent"}}{{template "layout-start" .}}
 <p>{{.ClientName}} is requesting access.</p>
+{{if .SelfAsserted}}<p>The client name is self-asserted.</p>{{end}}
+{{if .ClientIDHost}}<p>Client host: {{.ClientIDHost}}</p>{{end}}
+{{if .RedirectHost}}<p>Redirect host: {{.RedirectHost}}</p>{{end}}
 <p>Scopes: {{.Scope}}</p>
 <p>Resource: {{.Resource}}</p>
 <form method="post" action="{{.Action}}">
