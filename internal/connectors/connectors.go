@@ -22,6 +22,7 @@ import (
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/consent"
 	"github.com/izmno/poorter/internal/fetch"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/store"
 	"github.com/izmno/poorter/internal/web"
@@ -134,6 +135,9 @@ type Options struct {
 	SessionIdleLifetime     time.Duration
 	SessionAbsoluteLifetime time.Duration
 	RandRead                func([]byte) (int, error)
+	RateLimit               int
+	BodyLimit               int64
+	TrustedProxies          []string
 }
 
 // Handler serves /callback/{connector} and starts sign-in for /authorize.
@@ -154,6 +158,7 @@ type Handler struct {
 	sessionIdleLifetime     time.Duration
 	sessionAbsoluteLifetime time.Duration
 	randRead                func([]byte) (int, error)
+	gate                    limit.Gate
 }
 
 // New builds oidc connectors from config.
@@ -182,6 +187,18 @@ func New(opts Options) (*Handler, error) {
 	if randRead == nil {
 		randRead = rand.Read
 	}
+	rate := opts.RateLimit
+	if rate <= 0 {
+		rate = limit.DefaultCallbackRate
+	}
+	body := opts.BodyLimit
+	if body <= 0 {
+		body = limit.DefaultBody
+	}
+	proxies, err := limit.ParseProxies(opts.TrustedProxies)
+	if err != nil {
+		proxies = &limit.Proxies{}
+	}
 	h := &Handler{
 		issuer:                  strings.TrimRight(strings.TrimSpace(opts.Issuer), "/"),
 		connectors:              map[string]Connector{},
@@ -197,6 +214,12 @@ func New(opts Options) (*Handler, error) {
 		sessionIdleLifetime:     idle,
 		sessionAbsoluteLifetime: absolute,
 		randRead:                randRead,
+	}
+	h.gate = limit.Gate{
+		Limiter: limit.NewLimiter(rate, limit.Window),
+		Body:    body,
+		Proxies: proxies,
+		Now:     h.now,
 	}
 	for _, cfg := range opts.Connectors {
 		if cfg.Type != "" && cfg.Type != "oidc" {
@@ -286,6 +309,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		setCallbackHeaders(w)
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	result, retry := h.gate.Check(w, r)
+	switch result {
+	case limit.TooManyRequests:
+		setCallbackHeaders(w)
+		w.Header().Set("Retry-After", limit.RetryAfter(retry))
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return
+	case limit.BodyTooLarge:
+		setCallbackHeaders(w)
+		http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+		return
+	case limit.BodyUnreadable:
+		writeErrorPage(w, http.StatusBadRequest)
 		return
 	}
 	conn, found := h.connectors[name]

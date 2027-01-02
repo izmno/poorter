@@ -40,7 +40,20 @@ audience: https://api.example.com
 access_token_lifetime: 10m
 refresh_token_idle_lifetime: 336h
 refresh_token_absolute_lifetime: 2160h
-token_rate_limit: 60
+limits:
+  rate:
+    authorize: 60
+    token: 30
+    revoke: 30
+    callback: 60
+    consent: 30
+  body:
+    authorize: 16384
+    token: 16384
+    revoke: 16384
+    callback: 16384
+    consent: 16384
+trusted_proxies: []
 ```
 
 `audience` is the default access-token audience until resource indicators set `aud`. When it is omitted, the audience is the issuer.
@@ -94,7 +107,15 @@ clients:
 
 `post_logout_redirect_uris` lists the exact URIs that `/logout` may redirect to after sign-out. Each value follows the same URI rules as `redirect_uris`.
 
-`token_rate_limit` is the maximum number of `POST /token` requests allowed from one client IP in one minute. The default is `60`. An explicit `0` is refused. Excess requests receive 429 and `Retry-After` and do not resolve the client. The limiter tracks a bounded number of client addresses and evicts the oldest. Behind a reverse proxy, every client shares the proxy address and therefore shares one limit.
+## Request limits
+
+`limits.rate.authorize`, `limits.rate.token`, `limits.rate.revoke`, `limits.rate.callback`, and `limits.rate.consent` are the maximum requests allowed from one client address in one minute. The defaults are `60` for `/authorize` and `/callback/{connector}`, and `30` for `/token`, `/revoke`, and the consent POST. Each rate must be an integer from `1` to `10000`. `limits.body` sets the request body limit in bytes for the same endpoints. The default body limit is `16384`. A request over the body limit receives 413. A request over the rate limit receives 429 and `Retry-After`. Limit responses contain no request data. Each body limit must be a positive integer. `0`, a negative value, or a non-number is refused.
+
+The client address is the host of the direct connection, with any IPv6 zone ID removed. IPv4 and IPv4-mapped clients are keyed by the full address. IPv6 clients are keyed by the `/64` prefix. `trusted_proxies` lists IP addresses or CIDR prefixes. When the direct connection is a trusted proxy, the client address is the rightmost valid `X-Forwarded-For` address that is not itself a trusted proxy. Walking stops at the first hop that is not a valid IP, and the direct connection address is used. If that header is missing or contains no such address, the direct connection address is used. When no trusted proxies are configured, `X-Forwarded-For` is ignored.
+
+`token_rate_limit` remains accepted as an alias for `limits.rate.token`. When `limits.rate.revoke` is unset, `token_rate_limit` also sets the `/revoke` rate. Setting both `token_rate_limit` and `limits.rate.token` is refused.
+
+The limiter stores a bounded number of client addresses, drops entries older than one minute, and evicts the oldest address when the store is full.
 
 ## Dynamic client registration
 

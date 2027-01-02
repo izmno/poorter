@@ -95,13 +95,14 @@ func startPages(t *testing.T, client clients.Client) *pageEnv {
 		Now:          func() time.Time { return now },
 	})
 	oauthHandler := oauth.New(oauth.Options{
-		Issuer:           testIssuer,
-		AllowedResources: []string{testResource},
-		Clients:          resolver,
-		Codes:            st,
-		Sessions:         st,
-		StartConsent:     consentHandler.StartConsent,
-		Now:              func() time.Time { return now },
+		Issuer:             testIssuer,
+		AllowedResources:   []string{testResource},
+		Clients:            resolver,
+		Codes:              st,
+		Sessions:           st,
+		StartConsent:       consentHandler.StartConsent,
+		Now:                func() time.Time { return now },
+		AuthorizeRateLimit: 10000,
 		SignIn: func(context.Context, *http.Request) (oauth.SignInResult, error) {
 			return oauth.SignInResult{Subject: user.ID, AuthTime: now}, nil
 		},

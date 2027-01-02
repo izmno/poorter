@@ -168,20 +168,21 @@ func e2eProtocolHandler(t *testing.T, issuer string, st *store.SQLStore, master 
 		t.Fatal(err)
 	}
 	oauthHandler := poauth.New(poauth.Options{
-		Issuer:           issuer,
-		Audience:         e2eAudience,
-		AllowedResources: []string{e2eResource},
-		Clients:          resolver,
-		Codes:            st,
-		Tokens:           st,
-		Users:            st,
-		IssueGuard:       st,
-		Keys:             st,
-		Signer:           keys.NewSigner(st, master),
-		Refresh:          st,
-		Sessions:         st,
-		BeginSignIn:      conn.BeginSignIn,
-		StartConsent:     consentHandler.StartConsent,
+		Issuer:             issuer,
+		Audience:           e2eAudience,
+		AllowedResources:   []string{e2eResource},
+		Clients:            resolver,
+		Codes:              st,
+		Tokens:             st,
+		Users:              st,
+		IssueGuard:         st,
+		Keys:               st,
+		Signer:             keys.NewSigner(st, master),
+		Refresh:            st,
+		Sessions:           st,
+		BeginSignIn:        conn.BeginSignIn,
+		StartConsent:       consentHandler.StartConsent,
+		AuthorizeRateLimit: 10000,
 	})
 	consentHandler.SetFinisher(oauthHandler)
 	conn.SetCompleter(oauthHandler)

@@ -108,13 +108,14 @@ func startEnv(t *testing.T, driver string) *testEnv {
 		Now:          clock.Now,
 	})
 	oauthHandler := oauth.New(oauth.Options{
-		Issuer:       testIssuer,
-		Clients:      resolver,
-		Codes:        st,
-		Sessions:     st,
-		BeginSignIn:  conn.BeginSignIn,
-		StartConsent: consentHandler.StartConsent,
-		Now:          clock.Now,
+		Issuer:             testIssuer,
+		Clients:            resolver,
+		Codes:              st,
+		Sessions:           st,
+		BeginSignIn:        conn.BeginSignIn,
+		StartConsent:       consentHandler.StartConsent,
+		Now:                clock.Now,
+		AuthorizeRateLimit: 10000,
 	})
 	consentHandler.SetFinisher(oauthHandler)
 	conn.SetCompleter(oauthHandler)
@@ -792,13 +793,14 @@ func consentMux(t *testing.T, env *testEnv, client clients.Client) http.Handler 
 		Now:          env.clock.Now,
 	})
 	oauthHandler := oauth.New(oauth.Options{
-		Issuer:       testIssuer,
-		Clients:      resolver,
-		Codes:        env.store,
-		Sessions:     env.store,
-		BeginSignIn:  env.conn.BeginSignIn,
-		StartConsent: consentHandler.StartConsent,
-		Now:          env.clock.Now,
+		Issuer:             testIssuer,
+		Clients:            resolver,
+		Codes:              env.store,
+		Sessions:           env.store,
+		BeginSignIn:        env.conn.BeginSignIn,
+		StartConsent:       consentHandler.StartConsent,
+		Now:                env.clock.Now,
+		AuthorizeRateLimit: 10000,
 	})
 	consentHandler.SetFinisher(oauthHandler)
 	env.conn.SetCompleter(oauthHandler)

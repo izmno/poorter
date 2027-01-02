@@ -19,6 +19,7 @@ import (
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/fetch"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/store"
 	"github.com/izmno/poorter/internal/web"
 )
@@ -38,7 +39,6 @@ const (
 	defaultAccessTokenLifetime     = 10 * time.Minute
 	defaultRefreshIdleLifetime     = 14 * 24 * time.Hour
 	defaultRefreshAbsoluteLifetime = 90 * 24 * time.Hour
-	defaultTokenRateLimit          = 60
 	codeBytes                      = 32
 	maxNonceChars                  = 512
 	maxResourceBytes               = 2048
@@ -179,6 +179,12 @@ type Options struct {
 	RefreshIdleLifetime     time.Duration
 	RefreshAbsoluteLifetime time.Duration
 	TokenRateLimit          int
+	AuthorizeRateLimit      int
+	RevokeRateLimit         int
+	AuthorizeBodyLimit      int64
+	TokenBodyLimit          int64
+	RevokeBodyLimit         int64
+	TrustedProxies          []string
 	Now                     func() time.Time
 	RandRead                func([]byte) (int, error)
 	Log                     func(msg string)
@@ -213,7 +219,9 @@ type Handler struct {
 	sessionIdleLifetime      time.Duration
 	sessionAbsoluteLifetime  time.Duration
 	onRefreshReuse           func()
-	limiter                  *ipLimiter
+	authorizeGate            limit.Gate
+	tokenGate                limit.Gate
+	revokeGate               limit.Gate
 	now                      func() time.Time
 	randRead                 func([]byte) (int, error)
 	log                      func(msg string)
@@ -257,9 +265,9 @@ func New(opts Options) *Handler {
 	if audience == "" {
 		audience = issuer
 	}
-	rateLimit := opts.TokenRateLimit
-	if rateLimit <= 0 {
-		rateLimit = defaultTokenRateLimit
+	proxies, err := limit.ParseProxies(opts.TrustedProxies)
+	if err != nil {
+		proxies = &limit.Proxies{}
 	}
 	logf := opts.Log
 	if logf == nil {
@@ -293,11 +301,28 @@ func New(opts Options) *Handler {
 		sessionIdleLifetime:     sessionIdle,
 		sessionAbsoluteLifetime: sessionAbsolute,
 		onRefreshReuse:          opts.OnRefreshReuse,
-		limiter:                 newIPLimiter(rateLimit, time.Minute),
 		now:                     now,
 		randRead:                randRead,
 		log:                     logf,
 		mux:                     http.NewServeMux(),
+	}
+	h.authorizeGate = limit.Gate{
+		Limiter: limit.NewLimiter(positiveOr(opts.AuthorizeRateLimit, limit.DefaultAuthorizeRate), limit.Window),
+		Body:    positive64Or(opts.AuthorizeBodyLimit, limit.DefaultBody),
+		Proxies: proxies,
+		Now:     h.now,
+	}
+	h.tokenGate = limit.Gate{
+		Limiter: limit.NewLimiter(positiveOr(opts.TokenRateLimit, limit.DefaultTokenRate), limit.Window),
+		Body:    positive64Or(opts.TokenBodyLimit, limit.DefaultBody),
+		Proxies: proxies,
+		Now:     h.now,
+	}
+	h.revokeGate = limit.Gate{
+		Limiter: limit.NewLimiter(positiveOr(opts.RevokeRateLimit, limit.DefaultRevokeRate), limit.Window),
+		Body:    positive64Or(opts.RevokeBodyLimit, limit.DefaultBody),
+		Proxies: proxies,
+		Now:     h.now,
 	}
 	h.mux.HandleFunc(authorizePath, h.serveAuthorize)
 	h.mux.HandleFunc(tokenPath, h.serveToken)
@@ -375,6 +400,9 @@ func (h *Handler) isLogoutPath(path string) bool {
 
 func (h *Handler) serveAuthorize(w http.ResponseWriter, r *http.Request) {
 	setAuthorizeHeaders(w)
+	if !h.allowAuthorize(w, r) {
+		return
+	}
 	query := r.URL.Query()
 	clientID := firstQuery(query, "client_id")
 	redirectURI := firstQuery(query, "redirect_uri")

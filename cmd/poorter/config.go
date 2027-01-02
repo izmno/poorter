@@ -12,6 +12,7 @@ import (
 
 	"github.com/izmno/poorter/internal/clients"
 	"github.com/izmno/poorter/internal/keys"
+	"github.com/izmno/poorter/internal/limit"
 	"github.com/izmno/poorter/internal/oauth"
 	"github.com/izmno/poorter/internal/oidc"
 	"github.com/izmno/poorter/internal/policy"
@@ -86,6 +87,26 @@ type CORS struct {
 	AllowedOrigins []string
 }
 
+// EndpointLimits holds per-endpoint numeric limits.
+type EndpointLimits struct {
+	Authorize    int
+	AuthorizeSet bool
+	Token        int
+	TokenSet     bool
+	Revoke       int
+	RevokeSet    bool
+	Callback     int
+	CallbackSet  bool
+	Consent      int
+	ConsentSet   bool
+}
+
+// Limits holds configurable rate and body limits.
+type Limits struct {
+	Rate EndpointLimits
+	Body EndpointLimits
+}
+
 // Config is the loaded and validated configuration. Secret values are held
 // only in memory and must never be written to logs or error messages.
 type Config struct {
@@ -105,6 +126,8 @@ type Config struct {
 	SessionAbsoluteLifetimeRaw string
 	TokenRateLimit             int
 	TokenRateLimitSet          bool
+	Limits                     Limits
+	TrustedProxies             []string
 	Clients                    []Client
 	Registry                   *clients.Registry
 	CIMD                       clients.Policy
@@ -193,6 +216,19 @@ var dcrFields = map[string]fieldSpec{
 	"rate_limit":             {kind: kindInt},
 }
 
+var limitEndpointFields = map[string]fieldSpec{
+	"authorize": {kind: kindInt},
+	"token":     {kind: kindInt},
+	"revoke":    {kind: kindInt},
+	"callback":  {kind: kindInt},
+	"consent":   {kind: kindInt},
+}
+
+var limitsFields = map[string]fieldSpec{
+	"rate": {kind: kindMap, fields: limitEndpointFields},
+	"body": {kind: kindMap, fields: limitEndpointFields},
+}
+
 var rootFields = map[string]fieldSpec{
 	"issuer":                          {kind: kindHTTPSURL, required: true},
 	"listen":                          {kind: kindString},
@@ -204,6 +240,8 @@ var rootFields = map[string]fieldSpec{
 	"session_idle_lifetime":           {kind: kindString},
 	"session_absolute_lifetime":       {kind: kindString},
 	"token_rate_limit":                {kind: kindInt},
+	"limits":                          {kind: kindMap, fields: limitsFields},
+	"trusted_proxies":                 {kind: kindStringList},
 	"clients":                         {kind: kindMapList, fields: clientFields},
 	"connectors":                      {kind: kindMapList, fields: connectorFields},
 	"signup":                          {kind: kindMap, fields: signupFields},
@@ -286,6 +324,9 @@ func parseConfig(path string, data []byte, lookup envLookup) (*Config, error) {
 		return nil, err
 	}
 	if err := validateTokenSettings(path, cfg); err != nil {
+		return nil, err
+	}
+	if err := validateLimits(path, cfg); err != nil {
 		return nil, err
 	}
 	if err := validateAllowedResources(path, cfg); err != nil {
@@ -659,6 +700,17 @@ func buildConfig(values map[string]any) *Config {
 		cfg.TokenRateLimit = v
 		cfg.TokenRateLimitSet = true
 	}
+	if m, ok := values["limits"].(map[string]any); ok {
+		if rate, ok := m["rate"].(map[string]any); ok {
+			readEndpointLimits(rate, &cfg.Limits.Rate)
+		}
+		if body, ok := m["body"].(map[string]any); ok {
+			readEndpointLimits(body, &cfg.Limits.Body)
+		}
+	}
+	if v, ok := values["trusted_proxies"].([]string); ok {
+		cfg.TrustedProxies = v
+	}
 	if items, ok := values["clients"].([]map[string]any); ok {
 		for _, item := range items {
 			c := Client{}
@@ -855,10 +907,7 @@ func validateTokenSettings(file string, cfg *Config) error {
 		}
 		cfg.AccessTokenLifetime = lifetime
 	}
-	if !cfg.TokenRateLimitSet {
-		cfg.TokenRateLimit = 60
-	}
-	if cfg.TokenRateLimit < 1 || cfg.TokenRateLimit > 10000 {
+	if cfg.TokenRateLimitSet && (cfg.TokenRateLimit < 1 || cfg.TokenRateLimit > 10000) {
 		return configErrorf(file, "invalid value for key %q", "token_rate_limit")
 	}
 	idle, err := parseRefreshLifetime(cfg.RefreshIdleLifetimeRaw, 14*24*time.Hour)
@@ -902,6 +951,99 @@ func validateDCR(file string, cfg *Config) error {
 		return configErrorf(file, "%s", err.Error())
 	}
 	cfg.DCR = clients.NormalizeDCRPolicy(cfg.DCR)
+	return nil
+}
+
+func readEndpointLimits(values map[string]any, dest *EndpointLimits) {
+	if v, ok := values["authorize"].(int); ok {
+		dest.Authorize = v
+		dest.AuthorizeSet = true
+	}
+	if v, ok := values["token"].(int); ok {
+		dest.Token = v
+		dest.TokenSet = true
+	}
+	if v, ok := values["revoke"].(int); ok {
+		dest.Revoke = v
+		dest.RevokeSet = true
+	}
+	if v, ok := values["callback"].(int); ok {
+		dest.Callback = v
+		dest.CallbackSet = true
+	}
+	if v, ok := values["consent"].(int); ok {
+		dest.Consent = v
+		dest.ConsentSet = true
+	}
+}
+
+func validateLimits(file string, cfg *Config) error {
+	if cfg.TokenRateLimitSet && cfg.Limits.Rate.TokenSet {
+		return configErrorf(file, "invalid value for key %q", "limits.rate.token")
+	}
+	if cfg.TokenRateLimitSet && !cfg.Limits.Rate.TokenSet {
+		cfg.Limits.Rate.Token = cfg.TokenRateLimit
+		cfg.Limits.Rate.TokenSet = true
+	}
+	if cfg.TokenRateLimitSet && !cfg.Limits.Rate.RevokeSet {
+		cfg.Limits.Rate.Revoke = cfg.TokenRateLimit
+		cfg.Limits.Rate.RevokeSet = true
+	}
+	if err := applyRateLimit(file, "limits.rate.authorize", &cfg.Limits.Rate.Authorize, cfg.Limits.Rate.AuthorizeSet, limit.DefaultAuthorizeRate); err != nil {
+		return err
+	}
+	if err := applyRateLimit(file, "limits.rate.token", &cfg.Limits.Rate.Token, cfg.Limits.Rate.TokenSet, limit.DefaultTokenRate); err != nil {
+		return err
+	}
+	if err := applyRateLimit(file, "limits.rate.revoke", &cfg.Limits.Rate.Revoke, cfg.Limits.Rate.RevokeSet, limit.DefaultRevokeRate); err != nil {
+		return err
+	}
+	if err := applyRateLimit(file, "limits.rate.callback", &cfg.Limits.Rate.Callback, cfg.Limits.Rate.CallbackSet, limit.DefaultCallbackRate); err != nil {
+		return err
+	}
+	if err := applyRateLimit(file, "limits.rate.consent", &cfg.Limits.Rate.Consent, cfg.Limits.Rate.ConsentSet, limit.DefaultConsentRate); err != nil {
+		return err
+	}
+	if err := applyPositiveLimit(file, "limits.body.authorize", &cfg.Limits.Body.Authorize, cfg.Limits.Body.AuthorizeSet, limit.DefaultBody); err != nil {
+		return err
+	}
+	if err := applyPositiveLimit(file, "limits.body.token", &cfg.Limits.Body.Token, cfg.Limits.Body.TokenSet, limit.DefaultBody); err != nil {
+		return err
+	}
+	if err := applyPositiveLimit(file, "limits.body.revoke", &cfg.Limits.Body.Revoke, cfg.Limits.Body.RevokeSet, limit.DefaultBody); err != nil {
+		return err
+	}
+	if err := applyPositiveLimit(file, "limits.body.callback", &cfg.Limits.Body.Callback, cfg.Limits.Body.CallbackSet, limit.DefaultBody); err != nil {
+		return err
+	}
+	if err := applyPositiveLimit(file, "limits.body.consent", &cfg.Limits.Body.Consent, cfg.Limits.Body.ConsentSet, limit.DefaultBody); err != nil {
+		return err
+	}
+	cfg.TokenRateLimit = cfg.Limits.Rate.Token
+	if _, err := limit.ParseProxies(cfg.TrustedProxies); err != nil {
+		return configErrorf(file, "invalid value for key %q", "trusted_proxies")
+	}
+	return nil
+}
+
+func applyRateLimit(file, key string, dest *int, set bool, fallback int) error {
+	if err := applyPositiveLimit(file, key, dest, set, fallback); err != nil {
+		return err
+	}
+	if *dest > limit.MaxRate {
+		return configErrorf(file, "invalid value for key %q", key)
+	}
+	return nil
+}
+
+func applyPositiveLimit(file, key string, dest *int, set bool, fallback int) error {
+	if !set {
+		*dest = fallback
+		return nil
+	}
+	if *dest < 1 {
+		return configErrorf(file, "invalid value for key %q", key)
+	}
 	return nil
 }
 
