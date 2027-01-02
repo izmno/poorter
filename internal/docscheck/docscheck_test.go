@@ -311,16 +311,25 @@ func TestMCPClientGuideRejectsReviewerProbes(t *testing.T) {
 		name string
 		text string
 	}{
-		{"dcr default contradicted", strings.Replace(guide, "`dcr.enabled` defaults to `false`", "`dcr.enabled` defaults to `true`", 1)},
-		{"access lifetime contradicted", strings.Replace(guide, "`access_token_lifetime` defaults to `10m`", "`access_token_lifetime` defaults to `15m`", 1)},
-		{"refresh idle contradicted", strings.Replace(guide, "`refresh_token_idle_lifetime` defaults to `336h`", "`refresh_token_idle_lifetime` defaults to `24h`", 1)},
-		{"refresh absolute contradicted", strings.Replace(guide, "`refresh_token_absolute_lifetime` defaults to `2160h`", "`refresh_token_absolute_lifetime` defaults to `24h`", 1)},
-		{"consent remembered", strings.Replace(guide, "Consent is not remembered", "Consent is remembered", 1)},
+		{"dcr default contradicted", strings.Replace(guide, "| `dcr.enabled` | `false` |", "| `dcr.enabled` | `true` |", 1)},
+		{"access lifetime contradicted", strings.Replace(guide, "| `access_token_lifetime` | `10m` |", "| `access_token_lifetime` | `15m` |", 1)},
+		{"refresh idle contradicted", strings.Replace(guide, "| `refresh_token_idle_lifetime` | `336h` |", "| `refresh_token_idle_lifetime` | `24h` |", 1)},
+		{"refresh absolute contradicted", strings.Replace(guide, "| `refresh_token_absolute_lifetime` | `2160h` |", "| `refresh_token_absolute_lifetime` | `24h` |", 1)},
+		{"consent remembered", strings.Replace(guide, "| consent remembered | `false` |", "| consent remembered | `true` |", 1)},
 		{"dcr enabled with empty allowlist", guide + "\n```yaml\nissuer: https://auth.example.com\ndcr:\n  enabled: true\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
 		{"non-loopback http redirect", guide + "\nUse http://client.example.com/callback as a redirect URI.\n"},
+		{"uppercase HTTP redirect", guide + "\nUse HTTP://client.example.com/callback as a redirect URI.\n"},
 		{"wildcard cimd.patterns", guide + "\n```yaml\nissuer: https://auth.example.com\ncimd:\n  mode: pattern\n  patterns:\n    - \"*\"\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"yml fence wildcard", guide + "\n```yml\nissuer: https://auth.example.com\ncimd:\n  mode: pattern\n  patterns:\n    - \"*\"\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"untagged yaml empty dcr allowlist", guide + "\n```\nissuer: https://auth.example.com\ndcr:\n  enabled: true\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"inline cimd.patterns star", guide + "\nSet `cimd.patterns: [\"*\"]`.\n"},
+		{"leave allowlist empty with dcr enabled", guide + "\nSet `dcr.enabled: true` and leave dcr.redirect_uri_allowlist empty.\n"},
+		{"inline master_key", guide + "\nSet `master_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`.\n"},
+		{"inline mysql tls disable", guide + "\nSet `tls=false` on the MySQL DSN.\n"},
 		{"mysql tls disabled", guide + "\nSet tls=false on the MySQL DSN.\n"},
 		{"master key in config file", guide + "\n```yaml\nissuer: https://auth.example.com\nkeys:\n  master_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n```\n"},
+		{"html comment", guide + "\n<!-- hidden -->\n"},
+		{"other line contradicts access lifetime", guide + "\n`access_token_lifetime` is `15m`.\n"},
 		{"empty table cell", strings.Replace(guide, "| Manual MCP client test | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed |", "| Manual MCP client test | not yet observed |  | not yet observed | not yet observed | not yet observed | not yet observed |", 1)},
 	}
 	for _, tc := range cases {
@@ -330,6 +339,25 @@ func TestMCPClientGuideRejectsReviewerProbes(t *testing.T) {
 			}
 			if problems := MCPClientGuideProblems(root, tc.text); len(problems) == 0 {
 				t.Fatalf("probe %q was accepted", tc.name)
+			}
+		})
+	}
+}
+
+func TestMCPClientGuideRejectsDeletedSecurityStatements(t *testing.T) {
+	root := repoRoot(t)
+	guide, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range RequiredSecurityStatements() {
+		t.Run(statement, func(t *testing.T) {
+			text := strings.Replace(guide, "| "+statement+" |\n", "", 1)
+			if text == guide {
+				t.Fatal("security statement was not deleted")
+			}
+			if problems := MCPClientGuideProblems(root, text); len(problems) == 0 {
+				t.Fatalf("guide without %q was accepted", statement)
 			}
 		})
 	}

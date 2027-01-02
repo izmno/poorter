@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -17,8 +19,9 @@ var (
 	mailtoLink = regexp.MustCompile(`(?i)mailto:`)
 	heading    = regexp.MustCompile(`(?m)^#{1,6}\s+(.+?)\s*$`)
 	adrFile    = regexp.MustCompile(`^[0-9]{4}-.+\.md$`)
-	yamlFence  = regexp.MustCompile("(?s)```yaml\\n(.*?)```")
+	yamlFence  = regexp.MustCompile("(?s)```([^\\n`]*)\\n(.*?)```")
 	mdTableRow = regexp.MustCompile(`(?m)^\|(.+)\|$`)
+	inlineCode = regexp.MustCompile("`([^`]+)`")
 )
 
 // ChangeDocs returns the documentation files maintained with the project docs.
@@ -269,13 +272,50 @@ func SecurityPolicyProblems(text string) []string {
 }
 
 // YAMLExamples returns fenced YAML blocks from Markdown text.
+// It includes yaml and yml fences, and untagged fences that parse as
+// YAML objects with Poorter config keys.
 func YAMLExamples(text string) []string {
-	matches := yamlFence.FindAllStringSubmatch(text, -1)
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		out = append(out, strings.TrimSpace(m[1])+"\n")
+	var out []string
+	for _, block := range fencedBlocks(text) {
+		tag := strings.ToLower(strings.TrimSpace(block.tag))
+		body := strings.TrimSpace(block.body) + "\n"
+		switch tag {
+		case "yaml", "yml":
+			out = append(out, body)
+		case "":
+			if looksLikePoorterYAML(body) {
+				out = append(out, body)
+			}
+		}
 	}
 	return out
+}
+
+type fencedBlock struct {
+	tag  string
+	body string
+}
+
+func fencedBlocks(text string) []fencedBlock {
+	matches := yamlFence.FindAllStringSubmatch(text, -1)
+	out := make([]fencedBlock, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, fencedBlock{tag: m[1], body: m[2]})
+	}
+	return out
+}
+
+func looksLikePoorterYAML(body string) bool {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(body), &doc); err != nil || len(doc) == 0 {
+		return false
+	}
+	for _, key := range []string{"issuer", "keys", "clients", "cimd", "dcr", "store", "connectors", "allowed_resources", "limits"} {
+		if _, ok := doc[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // MarkdownTables returns Markdown tables as rows of cells.

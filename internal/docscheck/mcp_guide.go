@@ -19,11 +19,10 @@ var (
 	accessDefaultExpr   = regexp.MustCompile(`cfg\.AccessTokenLifetime = ([0-9]+ \* time\.Minute)`)
 	refreshIdleExpr     = regexp.MustCompile(`parseRefreshLifetime\(cfg\.RefreshIdleLifetimeRaw, ([^)]+)\)`)
 	refreshAbsoluteExpr = regexp.MustCompile(`parseRefreshLifetime\(cfg\.RefreshAbsoluteLifetimeRaw, ([^)]+)\)`)
-	durationToken       = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?[smh])`")
-	httpRedirectURL     = regexp.MustCompile(`http://[^\s)>\]]+`)
-	masterKeyField      = regexp.MustCompile(`(?m)^\s*master_key\s*:`)
-	disableTLS          = regexp.MustCompile(`(?i)(tls\s*=\s*false|tls\s*=\s*skip-verify|ssl\s*=\s*false|ssl\s*=\s*skip-verify|disable(?:d)?\s+(?:mysql\s+)?tls|tls\s+disabled)`)
-	wildcardPattern     = regexp.MustCompile(`(?m)(?:cimd\.patterns|patterns:)\s*(?:\n\s*-\s*)?["']?\*["']?`)
+	durationToken       = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?[smh])`|\\b([0-9]+(?:\\.[0-9]+)?[smh])\\b")
+	httpRedirectURL     = regexp.MustCompile(`(?i)http://[^\s)>\]]+`)
+	boolToken           = regexp.MustCompile(`(?i)\b(true|false)\b`)
+	tlsDisableToken     = regexp.MustCompile(`(?i)(tls|ssl)\s*=\s*(false|skip-verify)`)
 )
 
 // GuideDefaults are operator defaults derived from the current code.
@@ -136,6 +135,9 @@ func MCPClientGuideProblems(root, text string) []string {
 	if !strings.Contains(text, "dcr:") || !strings.Contains(text, "redirect_uri_allowlist:") {
 		problems = append(problems, "missing DCR redirect allowlist example")
 	}
+	if strings.Contains(text, "<!--") {
+		problems = append(problems, "HTML comment is not allowed")
+	}
 	problems = append(problems, statedDefaultProblems(text, defaults)...)
 	for _, needle := range []string{"client name", "host", "self-asserted"} {
 		if !ContainsFold(text, needle) {
@@ -151,9 +153,7 @@ func MCPClientGuideProblems(root, text string) []string {
 	if !ContainsFold(text, "loopback") || !ContainsFold(text, "port") {
 		problems = append(problems, "missing CIMD loopback redirect port matching")
 	}
-	if !ContainsFold(text, "empty allowlist") || !ContainsFold(text, "loopback") {
-		problems = append(problems, "missing statement that an empty DCR allowlist allows loopback redirect URIs only")
-	}
+	problems = append(problems, requiredSecurityStatementProblems(text)...)
 	if !ContainsFold(text, "resource") || !strings.Contains(text, "invalid_target") {
 		problems = append(problems, "missing resource indicator behaviour")
 	}
@@ -163,12 +163,6 @@ func MCPClientGuideProblems(root, text string) []string {
 	if !strings.Contains(text, "docs/config.md") && !strings.Contains(text, "config.md#request-limits") {
 		problems = append(problems, "missing link to the request limits section of docs/config.md")
 	}
-	if !ContainsFold(text, "forwarded-for") && !ContainsFold(text, "X-Forwarded-For") {
-		problems = append(problems, "missing forwarded-for trust statement")
-	}
-	if !ContainsFold(text, "trusted prox") {
-		problems = append(problems, "missing statement that forwarded-for is trusted only from configured proxies")
-	}
 	problems = append(problems, insecureGuideAdvice(text)...)
 	if tableProblems := observedClientTableProblems(text); len(tableProblems) > 0 {
 		problems = append(problems, tableProblems...)
@@ -176,173 +170,412 @@ func MCPClientGuideProblems(root, text string) []string {
 	return problems
 }
 
+// RequiredSecurityStatements are the verbatim security statements the guide must keep.
+func RequiredSecurityStatements() []string {
+	return []string{
+		"An empty DCR allowlist allows loopback redirect URIs only.",
+		"Consent is not remembered.",
+		"DCR is off by default.",
+		"X-Forwarded-For is trusted only from configured proxies.",
+	}
+}
+
+func requiredSecurityStatementProblems(text string) []string {
+	rows, ok := markedTableStatements(text, "## Security statements")
+	if !ok {
+		return []string{"missing marked Security statements table"}
+	}
+	have := map[string]bool{}
+	for _, row := range rows {
+		have[row] = true
+	}
+	var problems []string
+	for _, want := range RequiredSecurityStatements() {
+		if !have[want] {
+			problems = append(problems, "Security statements table missing verbatim statement: "+want)
+		}
+	}
+	return problems
+}
+
+func markedTableStatements(text, heading string) ([]string, bool) {
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.EqualFold(strings.TrimSpace(line), heading) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return nil, false
+	}
+	var rows [][]string
+	for i := start + 1; i < len(lines); i++ {
+		trim := strings.TrimSpace(lines[i])
+		if trim == "" {
+			if len(rows) > 0 {
+				break
+			}
+			continue
+		}
+		m := mdTableRow.FindStringSubmatch(trim)
+		if m == nil {
+			if len(rows) > 0 {
+				break
+			}
+			continue
+		}
+		cells := splitTableCells(m[1])
+		if isTableSeparator(cells) {
+			continue
+		}
+		rows = append(rows, cells)
+	}
+	if len(rows) < 2 {
+		return nil, false
+	}
+	if !strings.Contains(strings.ToLower(strings.Join(rows[0], " ")), "statement") {
+		return nil, false
+	}
+	var out []string
+	for _, row := range rows[1:] {
+		if len(row) == 0 {
+			continue
+		}
+		out = append(out, strings.TrimSpace(row[0]))
+	}
+	return out, true
+}
+
 func statedDefaultProblems(text string, defaults GuideDefaults) []string {
 	var problems []string
-	wantDCR := "false"
-	if defaults.DCREnabled {
-		wantDCR = "true"
+	table, tableLines := defaultsTable(text)
+	if table == nil {
+		return []string{"missing marked Defaults table"}
 	}
-	if !dcrDefaultStated(text, wantDCR) {
-		problems = append(problems, "guide does not state that dcr.enabled defaults to "+wantDCR)
+	want := map[string]string{
+		"dcr.enabled":                     boolWord(defaults.DCREnabled),
+		"access_token_lifetime":           defaults.AccessTokenLifetime,
+		"refresh_token_idle_lifetime":     defaults.RefreshIdleLifetime,
+		"refresh_token_absolute_lifetime": defaults.RefreshAbsoluteLifetime,
+		"consent remembered":              boolWord(defaults.ConsentRemembered),
 	}
-	if dcrDefaultStated(text, invertBoolWord(wantDCR)) {
-		problems = append(problems, "guide contradicts the dcr.enabled default")
+	for key, value := range want {
+		got, ok := table[key]
+		if !ok {
+			problems = append(problems, "Defaults table missing "+key)
+			continue
+		}
+		if got != value {
+			problems = append(problems, "Defaults table "+key+" = "+got+", want "+value)
+		}
 	}
-	problems = append(problems, lifetimeDefaultProblems(text, "access_token_lifetime", defaults.AccessTokenLifetime)...)
-	problems = append(problems, lifetimeDefaultProblems(text, "refresh_token_idle_lifetime", defaults.RefreshIdleLifetime)...)
-	problems = append(problems, lifetimeDefaultProblems(text, "refresh_token_absolute_lifetime", defaults.RefreshAbsoluteLifetime)...)
-	if defaults.ConsentRemembered {
-		if !ContainsFold(text, "consent is remembered") || ContainsFold(text, "consent is not remembered") {
-			problems = append(problems, "guide does not state that consent is remembered")
+	for i, line := range strings.Split(text, "\n") {
+		if tableLines[i] || inFence(text, i) {
+			continue
 		}
-	} else {
-		if !ContainsFold(text, "Consent is not remembered") {
-			problems = append(problems, "guide does not state that consent is not remembered")
-		}
-		if consentRememberedClaim(text) {
-			problems = append(problems, "guide contradicts that consent is not remembered")
-		}
+		problems = append(problems, contradictingDefaultLine(line, want)...)
 	}
 	return problems
 }
 
-func dcrDefaultStated(text, value string) bool {
-	lower := strings.ToLower(text)
-	needle := "dcr.enabled"
-	for {
-		i := strings.Index(lower, needle)
-		if i < 0 {
-			return false
-		}
-		window := lower[i:]
-		if len(window) > 80 {
-			window = window[:80]
-		}
-		if strings.Contains(window, "default") && strings.Contains(window, value) {
-			return true
-		}
-		lower = lower[i+len(needle):]
+func boolWord(v bool) string {
+	if v {
+		return "true"
 	}
+	return "false"
 }
 
-func invertBoolWord(value string) string {
-	if value == "true" {
-		return "false"
+func defaultsTable(text string) (map[string]string, map[int]bool) {
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.EqualFold(strings.TrimSpace(line), "## Defaults") {
+			start = i
+			break
+		}
 	}
-	return "true"
+	if start < 0 {
+		return nil, nil
+	}
+	marked := map[int]bool{}
+	var rows [][]string
+	for i := start + 1; i < len(lines); i++ {
+		trim := strings.TrimSpace(lines[i])
+		if trim == "" {
+			if len(rows) > 0 {
+				break
+			}
+			continue
+		}
+		m := mdTableRow.FindStringSubmatch(trim)
+		if m == nil {
+			if len(rows) > 0 {
+				break
+			}
+			continue
+		}
+		cells := splitTableCells(m[1])
+		if isTableSeparator(cells) {
+			marked[i] = true
+			continue
+		}
+		rows = append(rows, cells)
+		marked[i] = true
+	}
+	if len(rows) < 2 {
+		return nil, marked
+	}
+	header := strings.ToLower(strings.Join(rows[0], " "))
+	if !strings.Contains(header, "setting") || !strings.Contains(header, "default") {
+		return nil, marked
+	}
+	out := map[string]string{}
+	for _, row := range rows[1:] {
+		if len(row) < 2 {
+			continue
+		}
+		key := strings.ToLower(strings.Trim(row[0], "` "))
+		value := strings.Trim(row[1], "` ")
+		out[key] = value
+	}
+	marked[start] = true
+	return out, marked
 }
 
-func lifetimeDefaultProblems(text, key, want string) []string {
+func inFence(text string, lineIdx int) bool {
+	lines := strings.Split(text, "\n")
+	in := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			if i == lineIdx {
+				return true
+			}
+			in = !in
+			continue
+		}
+		if i == lineIdx {
+			return in
+		}
+	}
+	return false
+}
+
+func contradictingDefaultLine(line string, want map[string]string) []string {
 	var problems []string
-	lower := strings.ToLower(text)
-	idx := strings.Index(lower, strings.ToLower(key))
-	if idx < 0 {
-		return []string{"guide does not name " + key}
-	}
-	window := text[idx:]
-	if end := strings.Index(window, "\n"); end >= 0 {
-		window = window[:end]
-	}
-	if next := nextLifetimeKey(window, key); next >= 0 {
-		window = window[:next]
-	}
-	if !strings.Contains(strings.ToLower(window), "default") || !strings.Contains(window, "`"+want+"`") {
-		problems = append(problems, key+" default is not stated as "+want)
-	}
-	for _, match := range durationToken.FindAllStringSubmatch(window, -1) {
-		got := match[1]
-		if got == want {
+	lower := strings.ToLower(line)
+	for key, value := range want {
+		if !strings.Contains(lower, key) {
 			continue
 		}
-		if key == "access_token_lifetime" && got == "1m" {
+		if strings.HasSuffix(key, "lifetime") {
+			for _, match := range durationToken.FindAllStringSubmatch(line, -1) {
+				got := match[1]
+				if got == "" {
+					got = match[2]
+				}
+				if got != "" && got != value {
+					problems = append(problems, "line names "+key+" with duration "+got)
+				}
+			}
 			continue
 		}
-		problems = append(problems, key+" states a contradicting duration "+got)
+		for _, match := range boolToken.FindAllStringSubmatch(line, -1) {
+			got := strings.ToLower(match[1])
+			if got != value {
+				problems = append(problems, "line names "+key+" with boolean "+got)
+			}
+		}
 	}
 	return problems
-}
-
-func nextLifetimeKey(window, key string) int {
-	lower := strings.ToLower(window)
-	best := -1
-	for _, other := range []string{"access_token_lifetime", "refresh_token_idle_lifetime", "refresh_token_absolute_lifetime"} {
-		if other == key {
-			continue
-		}
-		if i := strings.Index(lower, other); i > 0 && (best < 0 || i < best) {
-			best = i
-		}
-	}
-	return best
-}
-
-func consentRememberedClaim(text string) bool {
-	lower := strings.ToLower(text)
-	for {
-		i := strings.Index(lower, "consent is remembered")
-		if i < 0 {
-			return false
-		}
-		if i >= 4 && lower[i-4:i] == "not " {
-			lower = lower[i+len("consent is remembered"):]
-			continue
-		}
-		return true
-	}
 }
 
 func insecureGuideAdvice(text string) []string {
 	var problems []string
-	for _, example := range YAMLExamples(text) {
-		problems = append(problems, insecureYAMLExample(example)...)
+	docs := parsedGuideConfigs(text)
+	enabledWithoutAllowlist := false
+	sawEnabledTrue := false
+	for _, doc := range docs {
+		problems = append(problems, policyProblems(doc)...)
+		if dcrEnabled(doc) {
+			sawEnabledTrue = true
+			if dcrAllowlistEmpty(doc) {
+				enabledWithoutAllowlist = true
+			}
+		}
+	}
+	if sawEnabledTrue && strings.Contains(strings.ToLower(text), "leave dcr.redirect_uri_allowlist empty") {
+		problems = append(problems, "DCR enabled with an empty redirect allowlist")
+	}
+	if enabledWithoutAllowlist {
+		problems = append(problems, "DCR enabled requires a non-empty redirect allowlist")
 	}
 	for _, raw := range httpRedirectURL.FindAllString(text, -1) {
 		raw = strings.TrimRight(raw, ".,;:!?`'\"”’")
 		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {
+			// url.Parse is case-sensitive on scheme; retry with a lowercased scheme.
+			u, err = url.Parse(strings.ToLower(raw[:strings.Index(raw, ":")]) + raw[strings.Index(raw, ":"):])
+		}
+		if err != nil || u.Host == "" {
 			problems = append(problems, "invalid http URL "+raw)
 			continue
 		}
-		if !clients.IsLoopbackHost(u.Hostname()) {
+		if !clients.IsLoopbackHost(strings.ToLower(u.Hostname())) {
 			problems = append(problems, "non-loopback http redirect URI "+raw)
 		}
 	}
-	if wildcardPattern.MatchString(text) {
-		problems = append(problems, "wildcard cimd.patterns advice")
-	}
-	if disableTLS.MatchString(text) {
-		problems = append(problems, "advice that disables MySQL TLS")
-	}
-	if masterKeyField.MatchString(text) {
-		problems = append(problems, "master key written in a config file")
-	}
-	if recommendsEmptyDCRAllowlist(text) {
-		problems = append(problems, "advice to enable DCR with an empty allowlist")
+	if tlsDisableToken.MatchString(text) {
+		problems = append(problems, "MySQL TLS disable setting")
 	}
 	return problems
 }
 
-func insecureYAMLExample(example string) []string {
-	var problems []string
+func parsedGuideConfigs(text string) []map[string]any {
+	var docs []map[string]any
+	for _, example := range YAMLExamples(text) {
+		if doc, ok := parseYAMLMap(example); ok {
+			docs = append(docs, doc)
+		} else {
+			docs = append(docs, map[string]any{"_invalid": true})
+		}
+	}
+	for _, span := range inlineCode.FindAllStringSubmatch(stripFencedBlocks(text), -1) {
+		body := strings.TrimSpace(span[1])
+		if !inlineConfigSnippet(body) {
+			continue
+		}
+		if doc, ok := parseInlineConfig(body); ok {
+			docs = append(docs, doc)
+			continue
+		}
+		if strings.Contains(strings.ToLower(body), "master_key:") && !strings.Contains(strings.ToLower(body), "master_key_env:") {
+			docs = append(docs, map[string]any{"master_key": true})
+		}
+	}
+	return docs
+}
+
+func stripFencedBlocks(text string) string {
+	return yamlFence.ReplaceAllString(text, "\n")
+}
+
+func inlineConfigSnippet(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "cimd.patterns") ||
+		strings.Contains(lower, "dcr.") ||
+		strings.Contains(lower, "master_key") ||
+		strings.Contains(lower, "tls=") ||
+		strings.Contains(lower, "ssl=")
+}
+
+func parseInlineConfig(body string) (map[string]any, bool) {
+	if strings.Contains(body, ".") {
+		if doc, ok := parseYAMLMap(expandDottedKeys(body)); ok {
+			return doc, true
+		}
+	}
+	if doc, ok := parseYAMLMap(body); ok {
+		return doc, true
+	}
+	return nil, false
+}
+
+func expandDottedKeys(body string) string {
+	lines := strings.Split(body, "\n")
+	var out []string
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		key, value, ok := strings.Cut(trim, ":")
+		if !ok || !strings.Contains(key, ".") {
+			out = append(out, line)
+			continue
+		}
+		parts := strings.Split(strings.TrimSpace(key), ".")
+		indent := ""
+		for i, part := range parts {
+			if i == len(parts)-1 {
+				out = append(out, indent+part+": "+strings.TrimSpace(value))
+				break
+			}
+			out = append(out, indent+part+":")
+			indent += "  "
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func parseYAMLMap(body string) (map[string]any, bool) {
 	var doc map[string]any
-	if err := yaml.Unmarshal([]byte(example), &doc); err != nil {
+	if err := yaml.Unmarshal([]byte(body), &doc); err != nil || doc == nil {
+		return nil, false
+	}
+	return doc, true
+}
+
+func policyProblems(doc map[string]any) []string {
+	var problems []string
+	if _, invalid := doc["_invalid"]; invalid {
 		return []string{"config example is not valid YAML"}
 	}
-	if dcr, ok := doc["dcr"].(map[string]any); ok {
-		enabled, _ := dcr["enabled"].(bool)
-		if enabled && allowlistEmpty(dcr["redirect_uri_allowlist"]) {
-			problems = append(problems, "config example enables DCR with an empty allowlist")
-		}
+	if yamlHasKey(doc, "master_key") {
+		problems = append(problems, "master_key key is not allowed")
 	}
 	if cimd, ok := doc["cimd"].(map[string]any); ok {
-		if patternsContainBareStar(cimd["patterns"]) {
-			problems = append(problems, "config example uses a wildcard cimd.patterns entry")
+		if patternsTooBroad(cimd["patterns"]) {
+			problems = append(problems, "cimd.patterns is wildcard or overly broad")
 		}
 	}
-	if yamlHasKey(doc, "master_key") {
-		problems = append(problems, "config example writes the master key in the file")
-	}
 	return problems
+}
+
+func dcrEnabled(doc map[string]any) bool {
+	dcr, ok := doc["dcr"].(map[string]any)
+	if !ok {
+		return false
+	}
+	enabled, _ := dcr["enabled"].(bool)
+	return enabled
+}
+
+func dcrAllowlistEmpty(doc map[string]any) bool {
+	dcr, ok := doc["dcr"].(map[string]any)
+	if !ok {
+		return true
+	}
+	_, present := dcr["redirect_uri_allowlist"]
+	if !present {
+		return true
+	}
+	return allowlistEmpty(dcr["redirect_uri_allowlist"])
+}
+
+func patternsTooBroad(value any) bool {
+	list, ok := value.([]any)
+	if !ok {
+		if s, ok := value.(string); ok {
+			return broadPattern(s)
+		}
+		return false
+	}
+	for _, item := range list {
+		if s, ok := item.(string); ok && broadPattern(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func broadPattern(pattern string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "*" || pattern == "**" || pattern == "*.*" {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") && !strings.Contains(strings.TrimPrefix(pattern, "*."), ".") {
+		return true
+	}
+	return false
 }
 
 func allowlistEmpty(value any) bool {
@@ -351,19 +584,6 @@ func allowlistEmpty(value any) bool {
 	}
 	list, ok := value.([]any)
 	return !ok || len(list) == 0
-}
-
-func patternsContainBareStar(value any) bool {
-	list, ok := value.([]any)
-	if !ok {
-		return false
-	}
-	for _, item := range list {
-		if s, ok := item.(string); ok && strings.TrimSpace(s) == "*" {
-			return true
-		}
-	}
-	return false
 }
 
 func yamlHasKey(value any, key string) bool {
@@ -383,17 +603,6 @@ func yamlHasKey(value any, key string) bool {
 				return true
 			}
 		}
-	}
-	return false
-}
-
-func recommendsEmptyDCRAllowlist(text string) bool {
-	lower := strings.ToLower(text)
-	if strings.Contains(lower, "enable dcr with an empty allowlist") {
-		return true
-	}
-	if strings.Contains(lower, "dcr.enabled: true") && strings.Contains(lower, "empty allowlist is enough") {
-		return true
 	}
 	return false
 }

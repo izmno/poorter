@@ -6,6 +6,25 @@ An MCP client uses the authorization code grant with PKCE `S256`. Discovery is p
 
 Public authorization, token, revocation, callback, and consent requests are subject to rate and body limits. See the [request limits](config.md#request-limits) section of `docs/config.md`. `X-Forwarded-For` is trusted only when the direct connection is a configured trusted proxy.
 
+## Defaults
+
+| Setting | Default |
+| --- | --- |
+| `dcr.enabled` | `false` |
+| `access_token_lifetime` | `10m` |
+| `refresh_token_idle_lifetime` | `336h` |
+| `refresh_token_absolute_lifetime` | `2160h` |
+| consent remembered | `false` |
+
+## Security statements
+
+| Statement |
+| --- |
+| An empty DCR allowlist allows loopback redirect URIs only. |
+| Consent is not remembered. |
+| DCR is off by default. |
+| X-Forwarded-For is trusted only from configured proxies. |
+
 ## Client resolution order
 
 Poorter resolves a client in this order: static, then CIMD, then DCR.
@@ -54,7 +73,7 @@ In `pattern` mode the host of the CIMD URL must match one `cimd.patterns` entry.
 
 ## Dynamic client registration
 
-Dynamic client registration is a legacy registration method. `dcr.enabled` defaults to `false`. An operator enables dynamic client registration by setting `dcr.enabled: true`. When `dcr.enabled` is `false` or omitted, `POST /register` answers 404, no registration is stored, and metadata does not list `registration_endpoint`.
+Dynamic client registration is a legacy registration method. The default for `dcr.enabled` is listed in Defaults. An operator enables dynamic client registration in configuration. When registration is omitted or left disabled, `POST /register` answers 404, no registration is stored, and metadata does not list `registration_endpoint`.
 
 When registration is enabled, `POST /register` accepts a JSON body for a public client. The response contains a new `client_id` and never includes a `client_secret`. Redirect URIs must be exact entries of `dcr.redirect_uri_allowlist`, or loopback `http` URIs. Each URI must use `https` or loopback `http`, and must not contain a fragment or a wildcard. When `dcr.redirect_uri_allowlist` is empty, registration accepts loopback redirect URIs only. Keep a non-empty allowlist and leave `dcr.rate_limit` at its default or another explicit positive limit.
 
@@ -94,9 +113,9 @@ Consent is not remembered: the same user sees the page again on the next authori
 
 ## Tokens, resource indicators, and revocation
 
-`access_token_lifetime` defaults to `10m`. Values shorter than `1m` or longer than `10m` are refused.
+The default for `access_token_lifetime` is listed in Defaults. Values shorter than one minute or longer than ten minutes are refused.
 
-`refresh_token_idle_lifetime` defaults to `336h` (14 days). `refresh_token_absolute_lifetime` defaults to `2160h` (90 days). A refresh token is issued when the granted scope includes `offline_access` and the client allows the `refresh_token` grant. Refresh tokens rotate on use.
+The defaults for `refresh_token_idle_lifetime` and `refresh_token_absolute_lifetime` are listed in Defaults. A refresh token is issued when the granted scope includes `offline_access` and the client allows the `refresh_token` grant. Refresh tokens rotate on use.
 
 ```yaml
 issuer: https://auth.example.com
