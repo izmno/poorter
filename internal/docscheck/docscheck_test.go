@@ -2,6 +2,7 @@ package docscheck
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,7 +55,7 @@ func TestREADMELinksTheOtherDocuments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"SECURITY.md", "CONTRIBUTING.md", "LICENSE", "docs/adr/README.md"}
+	want := []string{"SECURITY.md", "CONTRIBUTING.md", "LICENSE", "docs/adr/README.md", "docs/config.md", "docs/mcp-clients.md"}
 	links := RelativeLinks(text)
 	for _, target := range want {
 		found := false
@@ -237,5 +238,177 @@ func TestLicenceFileIsMIT(t *testing.T) {
 	}
 	if !strings.HasPrefix(text, "MIT License\n") {
 		t.Fatal("LICENSE is not the MIT licence text")
+	}
+}
+
+func TestMCPClientGuideExistsAndIsLinked(t *testing.T) {
+	root := repoRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "docs", "mcp-clients.md")); err != nil {
+		t.Fatalf("docs/mcp-clients.md: %v", err)
+	}
+	readme, err := ReadFile(root, "README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, link := range RelativeLinks(readme) {
+		if link == "docs/mcp-clients.md" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("README.md does not link to docs/mcp-clients.md")
+	}
+}
+
+func TestMCPClientGuideContent(t *testing.T) {
+	root := repoRoot(t)
+	text, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := MCPClientGuideProblems(root, text); len(problems) > 0 {
+		t.Fatalf("docs/mcp-clients.md problems: %v", problems)
+	}
+}
+
+func TestMCPClientGuideDefaultsMatchCode(t *testing.T) {
+	defaults, err := LoadGuideDefaults(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaults.DCREnabled {
+		t.Fatal("dcr.enabled default is true")
+	}
+	if defaults.AccessTokenLifetime != "10m" {
+		t.Fatalf("access token lifetime default = %s, want 10m", defaults.AccessTokenLifetime)
+	}
+	if defaults.RefreshIdleLifetime != "336h" {
+		t.Fatalf("refresh idle lifetime default = %s, want 336h", defaults.RefreshIdleLifetime)
+	}
+	if defaults.RefreshAbsoluteLifetime != "2160h" {
+		t.Fatalf("refresh absolute lifetime default = %s, want 2160h", defaults.RefreshAbsoluteLifetime)
+	}
+	if defaults.ConsentRemembered {
+		t.Fatal("consent is remembered")
+	}
+}
+
+func TestMCPClientGuideRejectsMissingRequiredContent(t *testing.T) {
+	if problems := MCPClientGuideProblems(repoRoot(t), "A short note."); len(problems) == 0 {
+		t.Fatal("incomplete MCP client guide was accepted")
+	}
+}
+
+func TestMCPClientGuideRejectsReviewerProbes(t *testing.T) {
+	root := repoRoot(t)
+	guide, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"dcr default contradicted", strings.Replace(guide, "| `dcr.enabled` | `false` |", "| `dcr.enabled` | `true` |", 1)},
+		{"access lifetime contradicted", strings.Replace(guide, "| `access_token_lifetime` | `10m` |", "| `access_token_lifetime` | `15m` |", 1)},
+		{"refresh idle contradicted", strings.Replace(guide, "| `refresh_token_idle_lifetime` | `336h` |", "| `refresh_token_idle_lifetime` | `24h` |", 1)},
+		{"refresh absolute contradicted", strings.Replace(guide, "| `refresh_token_absolute_lifetime` | `2160h` |", "| `refresh_token_absolute_lifetime` | `24h` |", 1)},
+		{"consent remembered", strings.Replace(guide, "| consent remembered | `false` |", "| consent remembered | `true` |", 1)},
+		{"dcr enabled with empty allowlist", guide + "\n```yaml\nissuer: https://auth.example.com\ndcr:\n  enabled: true\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"non-loopback http redirect", guide + "\nUse http://client.example.com/callback as a redirect URI.\n"},
+		{"uppercase HTTP redirect", guide + "\nUse HTTP://client.example.com/callback as a redirect URI.\n"},
+		{"wildcard cimd.patterns", guide + "\n```yaml\nissuer: https://auth.example.com\ncimd:\n  mode: pattern\n  patterns:\n    - \"*\"\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"yml fence wildcard", guide + "\n```yml\nissuer: https://auth.example.com\ncimd:\n  mode: pattern\n  patterns:\n    - \"*\"\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"untagged yaml empty dcr allowlist", guide + "\n```\nissuer: https://auth.example.com\ndcr:\n  enabled: true\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"inline cimd.patterns star", guide + "\nSet `cimd.patterns: [\"*\"]`.\n"},
+		{"leave allowlist empty with dcr enabled", guide + "\nSet `dcr.enabled: true` and leave dcr.redirect_uri_allowlist empty.\n"},
+		{"inline master_key", guide + "\nSet `master_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`.\n"},
+		{"inline mysql tls disable", guide + "\nSet `tls=false` on the MySQL DSN.\n"},
+		{"mysql tls disabled", guide + "\nSet tls=false on the MySQL DSN.\n"},
+		{"master key in config file", guide + "\n```yaml\nissuer: https://auth.example.com\nkeys:\n  master_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n```\n"},
+		{"html comment", guide + "\n<!-- hidden -->\n"},
+		{"other line contradicts access lifetime", guide + "\n`access_token_lifetime` is `15m`.\n"},
+		{"empty table cell", strings.Replace(guide, "| Manual MCP client test | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed |", "| Manual MCP client test | not yet observed |  | not yet observed | not yet observed | not yet observed | not yet observed |", 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.text == guide {
+				t.Fatal("probe did not change the guide")
+			}
+			if problems := MCPClientGuideProblems(root, tc.text); len(problems) == 0 {
+				t.Fatalf("probe %q was accepted", tc.name)
+			}
+		})
+	}
+}
+
+func TestMCPClientGuideRejectsDeletedSecurityStatements(t *testing.T) {
+	root := repoRoot(t)
+	guide, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range RequiredSecurityStatements() {
+		t.Run(statement, func(t *testing.T) {
+			text := strings.Replace(guide, "| "+statement+" |\n", "", 1)
+			if text == guide {
+				t.Fatal("security statement was not deleted")
+			}
+			if problems := MCPClientGuideProblems(root, text); len(problems) == 0 {
+				t.Fatalf("guide without %q was accepted", statement)
+			}
+		})
+	}
+}
+
+func TestObservedClientTableAcceptsObservedRecord(t *testing.T) {
+	text := "Recorded client behaviour.\n\n| Client name | Version | Date | `client_id` used | Redirect URIs | DCR body | Result |\n| --- | --- | --- | --- | --- | --- | --- |\n| Example client | 1.2.3 | 2026-12-28 | https://client.example.com/oauth.json | https://client.example.com/callback | none | signed in |\n"
+	if problems := observedClientTableProblems(text); len(problems) > 0 {
+		t.Fatalf("observed record was rejected: %v", problems)
+	}
+}
+
+func TestMCPClientGuideConfigExamplesPassCheckConfig(t *testing.T) {
+	root := repoRoot(t)
+	text, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	examples := YAMLExamples(text)
+	if len(examples) == 0 {
+		t.Fatal("docs/mcp-clients.md has no YAML config examples")
+	}
+	bin := filepath.Join(t.TempDir(), "poorter")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/poorter")
+	build.Dir = root
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build poorter: %v\n%s", err, out)
+	}
+	for i, example := range examples {
+		path := filepath.Join(t.TempDir(), "example.yaml")
+		if err := os.WriteFile(path, []byte(example), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bin, "check-config", "--config", path)
+		cmd.Env = append(os.Environ(), "POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Errorf("config example %d failed check-config: %v\n%s\n%s", i+1, err, example, out)
+		}
+	}
+}
+
+func TestMCPClientGuideHostsArePlaceholders(t *testing.T) {
+	text, err := ReadFile(repoRoot(t), filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bad := DisallowedHosts(text); len(bad) > 0 {
+		t.Fatalf("docs/mcp-clients.md has hosts outside the placeholder policy: %v", bad)
+	}
+	if found := PrivateReferences(text); len(found) > 0 {
+		t.Fatalf("docs/mcp-clients.md contains private references: %v", found)
 	}
 }

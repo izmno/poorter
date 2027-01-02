@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -17,6 +19,9 @@ var (
 	mailtoLink = regexp.MustCompile(`(?i)mailto:`)
 	heading    = regexp.MustCompile(`(?m)^#{1,6}\s+(.+?)\s*$`)
 	adrFile    = regexp.MustCompile(`^[0-9]{4}-.+\.md$`)
+	yamlFence  = regexp.MustCompile("(?s)```([^\\n`]*)\\n(.*?)```")
+	mdTableRow = regexp.MustCompile(`(?m)^\|(.+)\|$`)
+	inlineCode = regexp.MustCompile("`([^`]+)`")
 )
 
 // ChangeDocs returns the documentation files maintained with the project docs.
@@ -27,6 +32,7 @@ func ChangeDocs() []string {
 		"CONTRIBUTING.md",
 		filepath.Join("docs", "adr", "README.md"),
 		filepath.Join("docs", "adr", "template.md"),
+		filepath.Join("docs", "mcp-clients.md"),
 	}
 }
 
@@ -263,4 +269,103 @@ func SecurityPolicyProblems(text string) []string {
 		problems = append(problems, "mailto link")
 	}
 	return problems
+}
+
+// YAMLExamples returns fenced YAML blocks from Markdown text.
+// It includes yaml and yml fences, and untagged fences that parse as
+// YAML objects with Poorter config keys.
+func YAMLExamples(text string) []string {
+	var out []string
+	for _, block := range fencedBlocks(text) {
+		tag := strings.ToLower(strings.TrimSpace(block.tag))
+		body := strings.TrimSpace(block.body) + "\n"
+		switch tag {
+		case "yaml", "yml":
+			out = append(out, body)
+		case "":
+			if looksLikePoorterYAML(body) {
+				out = append(out, body)
+			}
+		}
+	}
+	return out
+}
+
+type fencedBlock struct {
+	tag  string
+	body string
+}
+
+func fencedBlocks(text string) []fencedBlock {
+	matches := yamlFence.FindAllStringSubmatch(text, -1)
+	out := make([]fencedBlock, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, fencedBlock{tag: m[1], body: m[2]})
+	}
+	return out
+}
+
+func looksLikePoorterYAML(body string) bool {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(body), &doc); err != nil || len(doc) == 0 {
+		return false
+	}
+	for _, key := range []string{"issuer", "keys", "clients", "cimd", "dcr", "store", "connectors", "allowed_resources", "limits"} {
+		if _, ok := doc[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// MarkdownTables returns Markdown tables as rows of cells.
+func MarkdownTables(text string) [][][]string {
+	lines := strings.Split(text, "\n")
+	var tables [][][]string
+	var current [][]string
+	flush := func() {
+		if len(current) > 0 {
+			tables = append(tables, current)
+			current = nil
+		}
+	}
+	for _, line := range lines {
+		m := mdTableRow.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			flush()
+			continue
+		}
+		cells := splitTableCells(m[1])
+		if isTableSeparator(cells) {
+			continue
+		}
+		current = append(current, cells)
+	}
+	flush()
+	return tables
+}
+
+func splitTableCells(row string) []string {
+	parts := strings.Split(row, "|")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		out = append(out, strings.TrimSpace(part))
+	}
+	return out
+}
+
+func isTableSeparator(cells []string) bool {
+	if len(cells) == 0 {
+		return false
+	}
+	for _, cell := range cells {
+		trim := strings.Trim(cell, ":- ")
+		if trim != "" {
+			return false
+		}
+		if !strings.Contains(cell, "-") {
+			return false
+		}
+	}
+	return true
 }

@@ -42,6 +42,7 @@ The public issuer is configuration, for example `https://auth.example.com`.
 - [Security policy](SECURITY.md)
 - [Contributing](CONTRIBUTING.md)
 - [Configuration](docs/config.md)
+- [MCP client sign-in](docs/mcp-clients.md)
 - [Licence](LICENSE)
 - [Architecture decision records](docs/adr/README.md)
 
