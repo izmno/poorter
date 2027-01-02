@@ -263,22 +263,82 @@ func TestMCPClientGuideExistsAndIsLinked(t *testing.T) {
 }
 
 func TestMCPClientGuideContent(t *testing.T) {
-	text, err := ReadFile(repoRoot(t), filepath.Join("docs", "mcp-clients.md"))
+	root := repoRoot(t)
+	text, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if problems := MCPClientGuideProblems(text); len(problems) > 0 {
+	if problems := MCPClientGuideProblems(root, text); len(problems) > 0 {
 		t.Fatalf("docs/mcp-clients.md problems: %v", problems)
 	}
 }
 
+func TestMCPClientGuideDefaultsMatchCode(t *testing.T) {
+	defaults, err := LoadGuideDefaults(repoRoot(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaults.DCREnabled {
+		t.Fatal("dcr.enabled default is true")
+	}
+	if defaults.AccessTokenLifetime != "10m" {
+		t.Fatalf("access token lifetime default = %s, want 10m", defaults.AccessTokenLifetime)
+	}
+	if defaults.RefreshIdleLifetime != "336h" {
+		t.Fatalf("refresh idle lifetime default = %s, want 336h", defaults.RefreshIdleLifetime)
+	}
+	if defaults.RefreshAbsoluteLifetime != "2160h" {
+		t.Fatalf("refresh absolute lifetime default = %s, want 2160h", defaults.RefreshAbsoluteLifetime)
+	}
+	if defaults.ConsentRemembered {
+		t.Fatal("consent is remembered")
+	}
+}
+
 func TestMCPClientGuideRejectsMissingRequiredContent(t *testing.T) {
-	if problems := MCPClientGuideProblems("A short note."); len(problems) == 0 {
+	if problems := MCPClientGuideProblems(repoRoot(t), "A short note."); len(problems) == 0 {
 		t.Fatal("incomplete MCP client guide was accepted")
 	}
-	unmarked := "| Client | `client_id` used | Redirect URIs | DCR body |\n| --- | --- | --- | --- |\n| Example | https://client.example.com/oauth.json | https://client.example.com/callback | {} |\n"
-	if problems := observedClientTableProblems(unmarked); len(problems) == 0 {
-		t.Fatal("table row without the not yet observed marker was accepted")
+}
+
+func TestMCPClientGuideRejectsReviewerProbes(t *testing.T) {
+	root := repoRoot(t)
+	guide, err := ReadFile(root, filepath.Join("docs", "mcp-clients.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"dcr default contradicted", strings.Replace(guide, "`dcr.enabled` defaults to `false`", "`dcr.enabled` defaults to `true`", 1)},
+		{"access lifetime contradicted", strings.Replace(guide, "`access_token_lifetime` defaults to `10m`", "`access_token_lifetime` defaults to `15m`", 1)},
+		{"refresh idle contradicted", strings.Replace(guide, "`refresh_token_idle_lifetime` defaults to `336h`", "`refresh_token_idle_lifetime` defaults to `24h`", 1)},
+		{"refresh absolute contradicted", strings.Replace(guide, "`refresh_token_absolute_lifetime` defaults to `2160h`", "`refresh_token_absolute_lifetime` defaults to `24h`", 1)},
+		{"consent remembered", strings.Replace(guide, "Consent is not remembered", "Consent is remembered", 1)},
+		{"dcr enabled with empty allowlist", guide + "\n```yaml\nissuer: https://auth.example.com\ndcr:\n  enabled: true\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"non-loopback http redirect", guide + "\nUse http://client.example.com/callback as a redirect URI.\n"},
+		{"wildcard cimd.patterns", guide + "\n```yaml\nissuer: https://auth.example.com\ncimd:\n  mode: pattern\n  patterns:\n    - \"*\"\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n```\n"},
+		{"mysql tls disabled", guide + "\nSet tls=false on the MySQL DSN.\n"},
+		{"master key in config file", guide + "\n```yaml\nissuer: https://auth.example.com\nkeys:\n  master_key: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n```\n"},
+		{"empty table cell", strings.Replace(guide, "| Manual MCP client test | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed |", "| Manual MCP client test | not yet observed |  | not yet observed | not yet observed | not yet observed | not yet observed |", 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.text == guide {
+				t.Fatal("probe did not change the guide")
+			}
+			if problems := MCPClientGuideProblems(root, tc.text); len(problems) == 0 {
+				t.Fatalf("probe %q was accepted", tc.name)
+			}
+		})
+	}
+}
+
+func TestObservedClientTableAcceptsObservedRecord(t *testing.T) {
+	text := "Recorded client behaviour.\n\n| Client name | Version | Date | `client_id` used | Redirect URIs | DCR body | Result |\n| --- | --- | --- | --- | --- | --- | --- |\n| Example client | 1.2.3 | 2026-12-28 | https://client.example.com/oauth.json | https://client.example.com/callback | none | signed in |\n"
+	if problems := observedClientTableProblems(text); len(problems) > 0 {
+		t.Fatalf("observed record was rejected: %v", problems)
 	}
 }
 

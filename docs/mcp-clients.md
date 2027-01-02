@@ -4,6 +4,8 @@ This guide describes how an MCP client signs in to Poorter. Examples use placeho
 
 An MCP client uses the authorization code grant with PKCE `S256`. Discovery is published at `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration`. Metadata lists `client_id_metadata_document_supported` as true. Authorization responses include the `iss` parameter.
 
+Public authorization, token, revocation, callback, and consent requests are subject to rate and body limits. See the [request limits](config.md#request-limits) section of `docs/config.md`. `X-Forwarded-For` is trusted only when the direct connection is a configured trusted proxy.
+
 ## Client resolution order
 
 Poorter resolves a client in this order: static, then CIMD, then DCR.
@@ -32,7 +34,7 @@ A static client receives an authorization code without a consent page after sign
 
 A CIMD `client_id` is an HTTPS URL with a path. The URL must not contain userinfo or a fragment. Poorter fetches the document and requires the document `client_id` to equal the fetched URL. The document must list at least one redirect URI.
 
-When `cimd.mode` is omitted, the mode is `allowlist`. In `allowlist` mode a CIMD URL is accepted only when it exactly equals an allowlist `url`. A redirect URI is accepted only when it is listed for that entry and listed in the fetched document.
+When `cimd.mode` is omitted, the mode is `allowlist`. In `allowlist` mode a CIMD URL is accepted only when it exactly equals an allowlist `url`. A redirect URI is accepted only when it is listed for that entry and listed in the fetched document. For a loopback `http` redirect URI, that allowlist match ignores the port.
 
 To allowlist a CIMD URL with its redirect URIs:
 
@@ -54,7 +56,7 @@ In `pattern` mode the host of the CIMD URL must match one `cimd.patterns` entry.
 
 Dynamic client registration is a legacy registration method. `dcr.enabled` defaults to `false`. An operator enables dynamic client registration by setting `dcr.enabled: true`. When `dcr.enabled` is `false` or omitted, `POST /register` answers 404, no registration is stored, and metadata does not list `registration_endpoint`.
 
-When registration is enabled, `POST /register` accepts a JSON body for a public client. The response contains a new `client_id` and never includes a `client_secret`. Redirect URIs must be exact entries of `dcr.redirect_uri_allowlist`, or loopback `http` URIs. Each URI must use `https` or loopback `http`, and must not contain a fragment or a wildcard.
+When registration is enabled, `POST /register` accepts a JSON body for a public client. The response contains a new `client_id` and never includes a `client_secret`. Redirect URIs must be exact entries of `dcr.redirect_uri_allowlist`, or loopback `http` URIs. Each URI must use `https` or loopback `http`, and must not contain a fragment or a wildcard. When `dcr.redirect_uri_allowlist` is empty, registration accepts loopback redirect URIs only. Keep a non-empty allowlist and leave `dcr.rate_limit` at its default or another explicit positive limit.
 
 To configure the DCR redirect allowlist:
 
@@ -64,6 +66,7 @@ dcr:
   enabled: true
   redirect_uri_allowlist:
     - https://client.example.com/callback
+  rate_limit: 10
 keys:
   master_key_env: POORTER_MASTER_KEY
 ```
@@ -78,7 +81,7 @@ The consent page shows:
 
 - the client name
 - the requested scopes
-- the resource, when the request named one
+- a Resource line, even when the request named no resource
 - the host of the redirect URI
 - for a CIMD client, the host of the `client_id`
 - a note that the client name is self-asserted
@@ -109,8 +112,8 @@ keys:
 
 ## Recorded client behaviour
 
-No manual MCP client test has been recorded. The table below is unverified. Every observation is marked not yet observed. Do not treat these cells as measured `client_id` values, redirect URIs, or DCR bodies.
+No manual MCP client test has been recorded. The table below is unverified. Every result cell is marked not yet observed. Do not treat these cells as measured `client_id` values, redirect URIs, or DCR bodies.
 
-| Client | `client_id` used | Redirect URIs | DCR body |
-| --- | --- | --- | --- |
-| Manual MCP client test | not yet observed | not yet observed | not yet observed |
+| Client name | Version | Date | `client_id` used | Redirect URIs | DCR body | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| Manual MCP client test | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed | not yet observed |
