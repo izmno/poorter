@@ -58,6 +58,60 @@ func TestLIM04LoadConfigCustomLimits(t *testing.T) {
 	}
 }
 
+func TestLegacyTokenRateLimitAppliesToRevoke(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poorter.yaml")
+	content := "issuer: https://auth.example.com\ntoken_rate_limit: 5\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path, func(name string) (string, bool) {
+		if name == "POORTER_TEST_SECRET" {
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Limits.Rate.Token != 5 {
+		t.Fatalf("token rate = %d", cfg.Limits.Rate.Token)
+	}
+	if cfg.Limits.Rate.Revoke != 5 {
+		t.Fatalf("revoke rate = %d, want legacy token_rate_limit", cfg.Limits.Rate.Revoke)
+	}
+}
+
+func TestLegacyTokenRateLimitDoesNotOverrideRevokeSetting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "poorter.yaml")
+	content := "issuer: https://auth.example.com\ntoken_rate_limit: 5\nlimits:\n  rate:\n    revoke: 7\nkeys:\n  master_key_env: POORTER_TEST_SECRET\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path, func(name string) (string, bool) {
+		if name == "POORTER_TEST_SECRET" {
+			return "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Limits.Rate.Revoke != 7 {
+		t.Fatalf("revoke rate = %d", cfg.Limits.Rate.Revoke)
+	}
+}
+
+func TestRateLimitCapRejected(t *testing.T) {
+	path := writeFile(t, "poorter.yaml", "issuer: https://auth.example.com\nlimits:\n  rate:\n    authorize: 10001\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
+	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)
+	if got.code == 0 {
+		t.Fatal("rate limit above 10000 was accepted")
+	}
+	if !strings.Contains(got.stderr, "limits.rate.authorize") {
+		t.Fatalf("stderr = %q", got.stderr)
+	}
+}
+
 func TestLIM09CheckConfigRejectsZeroTokenRate(t *testing.T) {
 	path := writeFile(t, "poorter.yaml", "issuer: https://auth.example.com\nlimits:\n  rate:\n    token: 0\nkeys:\n  master_key_env: POORTER_MASTER_KEY\n")
 	got := runBin(t, []string{"POORTER_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}, "check-config", "--config", path)

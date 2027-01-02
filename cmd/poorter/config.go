@@ -985,34 +985,38 @@ func validateLimits(file string, cfg *Config) error {
 		cfg.Limits.Rate.Token = cfg.TokenRateLimit
 		cfg.Limits.Rate.TokenSet = true
 	}
-	if err := applyRateDefault(file, "limits.rate.authorize", &cfg.Limits.Rate.Authorize, cfg.Limits.Rate.AuthorizeSet, limit.DefaultAuthorizeRate); err != nil {
+	if cfg.TokenRateLimitSet && !cfg.Limits.Rate.RevokeSet {
+		cfg.Limits.Rate.Revoke = cfg.TokenRateLimit
+		cfg.Limits.Rate.RevokeSet = true
+	}
+	if err := applyRateLimit(file, "limits.rate.authorize", &cfg.Limits.Rate.Authorize, cfg.Limits.Rate.AuthorizeSet, limit.DefaultAuthorizeRate); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.rate.token", &cfg.Limits.Rate.Token, cfg.Limits.Rate.TokenSet, limit.DefaultTokenRate); err != nil {
+	if err := applyRateLimit(file, "limits.rate.token", &cfg.Limits.Rate.Token, cfg.Limits.Rate.TokenSet, limit.DefaultTokenRate); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.rate.revoke", &cfg.Limits.Rate.Revoke, cfg.Limits.Rate.RevokeSet, limit.DefaultRevokeRate); err != nil {
+	if err := applyRateLimit(file, "limits.rate.revoke", &cfg.Limits.Rate.Revoke, cfg.Limits.Rate.RevokeSet, limit.DefaultRevokeRate); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.rate.callback", &cfg.Limits.Rate.Callback, cfg.Limits.Rate.CallbackSet, limit.DefaultCallbackRate); err != nil {
+	if err := applyRateLimit(file, "limits.rate.callback", &cfg.Limits.Rate.Callback, cfg.Limits.Rate.CallbackSet, limit.DefaultCallbackRate); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.rate.consent", &cfg.Limits.Rate.Consent, cfg.Limits.Rate.ConsentSet, limit.DefaultConsentRate); err != nil {
+	if err := applyRateLimit(file, "limits.rate.consent", &cfg.Limits.Rate.Consent, cfg.Limits.Rate.ConsentSet, limit.DefaultConsentRate); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.body.authorize", &cfg.Limits.Body.Authorize, cfg.Limits.Body.AuthorizeSet, limit.DefaultBody); err != nil {
+	if err := applyPositiveLimit(file, "limits.body.authorize", &cfg.Limits.Body.Authorize, cfg.Limits.Body.AuthorizeSet, limit.DefaultBody); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.body.token", &cfg.Limits.Body.Token, cfg.Limits.Body.TokenSet, limit.DefaultBody); err != nil {
+	if err := applyPositiveLimit(file, "limits.body.token", &cfg.Limits.Body.Token, cfg.Limits.Body.TokenSet, limit.DefaultBody); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.body.revoke", &cfg.Limits.Body.Revoke, cfg.Limits.Body.RevokeSet, limit.DefaultBody); err != nil {
+	if err := applyPositiveLimit(file, "limits.body.revoke", &cfg.Limits.Body.Revoke, cfg.Limits.Body.RevokeSet, limit.DefaultBody); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.body.callback", &cfg.Limits.Body.Callback, cfg.Limits.Body.CallbackSet, limit.DefaultBody); err != nil {
+	if err := applyPositiveLimit(file, "limits.body.callback", &cfg.Limits.Body.Callback, cfg.Limits.Body.CallbackSet, limit.DefaultBody); err != nil {
 		return err
 	}
-	if err := applyRateDefault(file, "limits.body.consent", &cfg.Limits.Body.Consent, cfg.Limits.Body.ConsentSet, limit.DefaultBody); err != nil {
+	if err := applyPositiveLimit(file, "limits.body.consent", &cfg.Limits.Body.Consent, cfg.Limits.Body.ConsentSet, limit.DefaultBody); err != nil {
 		return err
 	}
 	cfg.TokenRateLimit = cfg.Limits.Rate.Token
@@ -1022,7 +1026,17 @@ func validateLimits(file string, cfg *Config) error {
 	return nil
 }
 
-func applyRateDefault(file, key string, dest *int, set bool, fallback int) error {
+func applyRateLimit(file, key string, dest *int, set bool, fallback int) error {
+	if err := applyPositiveLimit(file, key, dest, set, fallback); err != nil {
+		return err
+	}
+	if *dest > limit.MaxRate {
+		return configErrorf(file, "invalid value for key %q", key)
+	}
+	return nil
+}
+
+func applyPositiveLimit(file, key string, dest *int, set bool, fallback int) error {
 	if !set {
 		*dest = fallback
 		return nil

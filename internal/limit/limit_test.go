@@ -1,6 +1,7 @@
 package limit
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,15 @@ func TestLimiterEvictsOldestAddress(t *testing.T) {
 	if limiter.Tracked() != 2 {
 		t.Fatalf("tracked addresses = %d, want 2", limiter.Tracked())
 	}
+	if limiter.OrderLen() != 2 {
+		t.Fatalf("order length = %d, want 2", limiter.OrderLen())
+	}
+	if limiter.Has("192.0.2.1") {
+		t.Fatal("oldest address was not evicted")
+	}
+	if !limiter.Has("192.0.2.2") || !limiter.Has("192.0.2.3") {
+		t.Fatal("newer addresses were evicted")
+	}
 }
 
 func TestLimiterDropsEntriesOlderThanWindow(t *testing.T) {
@@ -42,6 +52,37 @@ func TestLimiterDropsEntriesOlderThanWindow(t *testing.T) {
 	}
 	if limiter.Tracked() != 1 {
 		t.Fatalf("tracked after expiry = %d, want 1", limiter.Tracked())
+	}
+	if limiter.OrderLen() != 1 {
+		t.Fatalf("order length after expiry = %d, want 1", limiter.OrderLen())
+	}
+}
+
+func TestLimiterExpiryKeepsMemoryBounded(t *testing.T) {
+	limiter := NewLimiter(1, time.Minute)
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 20000; i++ {
+		if ok, _ := limiter.Allow("192.0.2.1", now); !ok {
+			t.Fatalf("cycle %d was limited", i)
+		}
+		if limiter.Tracked() > 1 || limiter.OrderLen() > 1 {
+			t.Fatalf("cycle %d tracked=%d order=%d", i, limiter.Tracked(), limiter.OrderLen())
+		}
+		now = now.Add(time.Minute + time.Second)
+	}
+	if limiter.Tracked() != 1 || limiter.OrderLen() != 1 {
+		t.Fatalf("final tracked=%d order=%d", limiter.Tracked(), limiter.OrderLen())
+	}
+}
+
+func TestLimiterCapKeepsMemoryBounded(t *testing.T) {
+	limiter := NewLimiter(1, time.Minute)
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < MaxTracked+50; i++ {
+		_, _ = limiter.Allow(fmt.Sprintf("addr-%d", i), now)
+		if limiter.Tracked() > MaxTracked || limiter.OrderLen() > MaxTracked {
+			t.Fatalf("tracked=%d order=%d", limiter.Tracked(), limiter.OrderLen())
+		}
 	}
 }
 
@@ -83,6 +124,54 @@ func TestClientAddrFallsBackWhenForwardedMissing(t *testing.T) {
 	req.RemoteAddr = "127.0.0.1:9999"
 	if got := ClientAddr(req, proxies); got != "127.0.0.1" {
 		t.Fatalf("addr = %q", got)
+	}
+}
+
+func TestClientAddrStopsOnUnparseableForwardedHop(t *testing.T) {
+	proxies, err := ParseProxies([]string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []string{
+		"203.0.113.9, not-an-ip",
+		"203.0.113.9, fe80::1%eth0",
+		"203.0.113.9, garbage",
+	}
+	for _, header := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/token", nil)
+		req.RemoteAddr = "127.0.0.1:9999"
+		req.Header.Set("X-Forwarded-For", header)
+		if got := ClientAddr(req, proxies); got != "127.0.0.1" {
+			t.Fatalf("header %q addr = %q, want direct peer", header, got)
+		}
+	}
+}
+
+func TestClientAddrKeysIPv6BySlash64(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/token", nil)
+	req.RemoteAddr = "[2001:db8:1:2:3:4:5:6]:4444"
+	if got := ClientAddr(req, nil); got != "2001:db8:1:2::" {
+		t.Fatalf("ipv6 addr = %q", got)
+	}
+	req.RemoteAddr = "[2001:db8:1:2:aaaa::1]:4444"
+	if got := ClientAddr(req, nil); got != "2001:db8:1:2::" {
+		t.Fatalf("same /64 addr = %q", got)
+	}
+}
+
+func TestClientAddrKeepsIPv4MappedAsIPv4(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/token", nil)
+	req.RemoteAddr = "[::ffff:192.0.2.10]:4444"
+	if got := ClientAddr(req, nil); got != "192.0.2.10" {
+		t.Fatalf("mapped addr = %q", got)
+	}
+}
+
+func TestClientAddrStripsRemoteZoneID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/token", nil)
+	req.RemoteAddr = "[fe80::1%eth0]:4444"
+	if got := ClientAddr(req, nil); got != "fe80::" {
+		t.Fatalf("zoned addr = %q", got)
 	}
 }
 

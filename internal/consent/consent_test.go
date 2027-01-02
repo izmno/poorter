@@ -682,6 +682,9 @@ func TestConsentRateLimiterEvictsOldestAddress(t *testing.T) {
 	if limiter.Tracked() != 2 {
 		t.Fatalf("tracked addresses = %d, want 2", limiter.Tracked())
 	}
+	if limiter.Has("192.0.2.1") {
+		t.Fatal("oldest address was not evicted")
+	}
 }
 
 func TestConsentCrossSiteOriginRefused(t *testing.T) {

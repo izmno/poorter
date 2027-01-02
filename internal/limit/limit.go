@@ -4,6 +4,7 @@ package limit
 
 import (
 	"bytes"
+	"container/list"
 	"errors"
 	"fmt"
 	"io"
@@ -28,11 +29,18 @@ const (
 	DefaultRevokeRate = 30
 	// DefaultConsentRate is the default consent POST requests per minute.
 	DefaultConsentRate = 30
+	// MaxRate is the largest configurable requests-per-minute value.
+	MaxRate = 10000
 	// Window is the rate-limit window.
 	Window = time.Minute
 	// MaxTracked is the maximum number of client addresses stored per limiter.
 	MaxTracked = 4096
 )
+
+type entry struct {
+	hits []time.Time
+	elem *list.Element
+}
 
 // Limiter counts requests per client address in a sliding window.
 type Limiter struct {
@@ -40,8 +48,8 @@ type Limiter struct {
 	limit  int
 	window time.Duration
 	maxIPs int
-	hits   map[string][]time.Time
-	order  []string
+	hits   map[string]*entry
+	order  *list.List
 }
 
 // NewLimiter returns a limiter that allows limit requests per window.
@@ -56,7 +64,8 @@ func NewLimiter(limit int, window time.Duration) *Limiter {
 		limit:  limit,
 		window: window,
 		maxIPs: MaxTracked,
-		hits:   map[string][]time.Time{},
+		hits:   map[string]*entry{},
+		order:  list.New(),
 	}
 }
 
@@ -72,25 +81,26 @@ func (l *Limiter) Allow(ip string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.sweepLocked(now)
+	ent, seen := l.hits[ip]
+	if !seen {
+		ent = l.rememberLocked(ip)
+	}
 	cutoff := now.Add(-l.window)
-	kept := l.hits[ip][:0]
-	for _, hit := range l.hits[ip] {
+	kept := ent.hits[:0]
+	for _, hit := range ent.hits {
 		if hit.After(cutoff) {
 			kept = append(kept, hit)
 		}
 	}
-	if _, seen := l.hits[ip]; !seen {
-		l.rememberLocked(ip)
-	}
 	if len(kept) >= l.limit {
-		l.hits[ip] = kept
+		ent.hits = kept
 		retry := l.window - now.Sub(kept[0])
 		if retry < time.Second {
 			retry = time.Second
 		}
 		return false, retry
 	}
-	l.hits[ip] = append(kept, now)
+	ent.hits = append(kept, now)
 	if len(l.hits) > l.maxIPs {
 		l.evictOldestLocked()
 	}
@@ -105,6 +115,27 @@ func (l *Limiter) Tracked() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.hits)
+}
+
+// OrderLen reports the eviction-queue length. Tests use it to check bounds.
+func (l *Limiter) OrderLen() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.order.Len()
+}
+
+// Has reports whether ip is currently stored.
+func (l *Limiter) Has(ip string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.hits[ip]
+	return ok
 }
 
 // SetMaxTracked lowers or raises the stored-address cap. Tests use it.
@@ -122,37 +153,49 @@ func (l *Limiter) SetMaxTracked(n int) {
 
 func (l *Limiter) sweepLocked(now time.Time) {
 	cutoff := now.Add(-l.window)
-	for ip, hits := range l.hits {
-		kept := hits[:0]
-		for _, hit := range hits {
+	for ip, ent := range l.hits {
+		kept := ent.hits[:0]
+		for _, hit := range ent.hits {
 			if hit.After(cutoff) {
 				kept = append(kept, hit)
 			}
 		}
 		if len(kept) == 0 {
-			delete(l.hits, ip)
+			l.removeLocked(ip, ent)
 			continue
 		}
-		l.hits[ip] = kept
+		ent.hits = kept
 	}
 }
 
-func (l *Limiter) rememberLocked(ip string) {
-	l.order = append(l.order, ip)
-	for len(l.hits) >= l.maxIPs && len(l.order) > 0 {
+func (l *Limiter) rememberLocked(ip string) *entry {
+	for len(l.hits) >= l.maxIPs {
 		l.evictOldestLocked()
 	}
+	ent := &entry{}
+	ent.elem = l.order.PushBack(ip)
+	l.hits[ip] = ent
+	return ent
 }
 
 func (l *Limiter) evictOldestLocked() {
-	for len(l.order) > 0 {
-		oldest := l.order[0]
-		l.order = l.order[1:]
-		if _, ok := l.hits[oldest]; !ok {
-			continue
-		}
-		delete(l.hits, oldest)
+	front := l.order.Front()
+	if front == nil {
 		return
+	}
+	ip, _ := front.Value.(string)
+	if ent, ok := l.hits[ip]; ok {
+		l.removeLocked(ip, ent)
+		return
+	}
+	l.order.Remove(front)
+}
+
+func (l *Limiter) removeLocked(ip string, ent *entry) {
+	delete(l.hits, ip)
+	if ent != nil && ent.elem != nil {
+		l.order.Remove(ent.elem)
+		ent.elem = nil
 	}
 }
 
@@ -177,7 +220,7 @@ func ParseProxies(values []string) (*Proxies, error) {
 			out.nets = append(out.nets, network)
 			continue
 		}
-		ip := net.ParseIP(item)
+		ip := parseIP(item)
 		if ip == nil {
 			return nil, fmt.Errorf("trusted_proxies[%d] is not a valid address", i)
 		}
@@ -203,25 +246,29 @@ func (p *Proxies) contains(ip net.IP) bool {
 	return false
 }
 
-// ClientAddr returns the client address for r. The direct connection host is
+// ClientAddr returns the rate-limit key for r. The direct connection host is
 // used unless that host is a configured trusted proxy, in which case the
 // rightmost valid X-Forwarded-For address that is not a trusted proxy is used.
+// IPv6 keys use the /64 prefix. IPv4 and IPv4-mapped addresses use /32.
 func ClientAddr(r *http.Request, proxies *Proxies) string {
-	direct := remoteHost(r.RemoteAddr)
+	directIP := parseRemoteIP(r.RemoteAddr)
+	direct := rateKey(directIP, remoteHost(r.RemoteAddr))
 	if proxies == nil || len(proxies.nets) == 0 {
 		return direct
 	}
-	directIP := net.ParseIP(direct)
 	if !proxies.contains(directIP) {
 		return direct
 	}
-	forwarded := forwardedAddrs(r.Header.Values("X-Forwarded-For"))
-	for i := len(forwarded) - 1; i >= 0; i-- {
-		ip := forwarded[i]
-		if ip == nil || proxies.contains(ip) {
+	hops := forwardedHops(r.Header.Values("X-Forwarded-For"))
+	for i := len(hops) - 1; i >= 0; i-- {
+		ip := parseForwardedHop(hops[i])
+		if ip == nil {
+			return direct
+		}
+		if proxies.contains(ip) {
 			continue
 		}
-		return canonicalIP(ip)
+		return rateKey(ip, "")
 	}
 	return direct
 }
@@ -229,40 +276,69 @@ func ClientAddr(r *http.Request, proxies *Proxies) string {
 func remoteHost(remoteAddr string) string {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
-		host = remoteAddr
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return canonicalIP(ip)
+		return remoteAddr
 	}
 	return host
 }
 
-func forwardedAddrs(values []string) []net.IP {
-	var out []net.IP
+func parseRemoteIP(remoteAddr string) net.IP {
+	return parseIP(stripZone(remoteHost(remoteAddr)))
+}
+
+func forwardedHops(values []string) []string {
+	var out []string
 	for _, value := range values {
 		for _, part := range strings.Split(value, ",") {
-			item := strings.TrimSpace(part)
-			if item == "" {
-				continue
-			}
-			if host, _, err := net.SplitHostPort(item); err == nil {
-				item = host
-			}
-			item = strings.Trim(item, "[]")
-			out = append(out, net.ParseIP(item))
+			out = append(out, strings.TrimSpace(part))
 		}
 	}
 	return out
 }
 
-func canonicalIP(ip net.IP) string {
+func parseForwardedHop(item string) net.IP {
+	if item == "" {
+		return nil
+	}
+	if host, _, err := net.SplitHostPort(item); err == nil {
+		item = host
+	}
+	item = strings.Trim(item, "[]")
+	return parseIP(item)
+}
+
+func parseIP(value string) net.IP {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	return net.ParseIP(value)
+}
+
+func stripZone(host string) string {
+	host = strings.Trim(host, "[]")
+	if i := strings.LastIndex(host, "%"); i >= 0 {
+		return host[:i]
+	}
+	return host
+}
+
+func rateKey(ip net.IP, fallback string) string {
 	if ip == nil {
-		return ""
+		return fallback
 	}
 	if v4 := ip.To4(); v4 != nil {
 		return v4.String()
 	}
-	return ip.String()
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return fallback
+	}
+	masked := make(net.IP, net.IPv6len)
+	copy(masked, ip16)
+	for i := 8; i < net.IPv6len; i++ {
+		masked[i] = 0
+	}
+	return masked.String()
 }
 
 // EnforceBody reads r.Body through http.MaxBytesReader and replaces the body
